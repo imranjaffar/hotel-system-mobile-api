@@ -3,6 +3,7 @@ package com.aurelia.hotel.service;
 
 import com.aurelia.hotel.persistence.User;
 import com.aurelia.hotel.persistence.UserRepository;
+import com.aurelia.hotel.dto.UserDto;
 import org.springframework.security.crypto.bcrypt.BCryptPasswordEncoder;
 import org.springframework.security.crypto.password.PasswordEncoder;
 import org.springframework.stereotype.Service;
@@ -15,20 +16,33 @@ public class UserService {
 
     private final UserRepository repo;
     private final PasswordEncoder encoder;
+    private final HotelOperationsService hotelOperationsService;
 
-    public UserService(UserRepository repo, PasswordEncoder encoder) {
+    public UserService(
+            UserRepository repo,
+            PasswordEncoder encoder,
+            HotelOperationsService hotelOperationsService) {
         this.repo = repo;
         this.encoder = encoder;
+        this.hotelOperationsService = hotelOperationsService;
     }
 
     // 🔥 CREATE USER
     public User createUser(User user) {
-
-        user.setPassword(encoder.encode(user.getPassword()));
-
-        if (repo.findByUsername(user.getUsername()).isPresent()) {
-            throw new RuntimeException("User with this name already exists");
+        if (user.getUsername() == null || user.getUsername().isBlank()) {
+            throw new IllegalArgumentException("Username is required");
         }
+        if (user.getPassword() == null || user.getPassword().isBlank()) {
+            throw new IllegalArgumentException("Password is required");
+        }
+        if (!hotelOperationsService.isKnownRole(user.getRole())) {
+            throw new IllegalArgumentException("Role is not recognized");
+        }
+        if (repo.findByUsername(user.getUsername()).isPresent()) {
+            throw new IllegalArgumentException("User with this name already exists");
+        }
+        user.setRole(user.getRole().trim().toUpperCase(java.util.Locale.ROOT));
+        user.setPassword(encoder.encode(user.getPassword()));
         return repo.save(user);
     }
 
@@ -54,21 +68,41 @@ public class UserService {
     }
 
     // 🔥 GET ALL USERS
-    public java.util.List<User> getAllUsers() {
-        return repo.findAll();
+    public java.util.List<UserDto> getAllUsers() {
+        return repo.findAll()
+            .stream()
+            .map(UserService::toDto)
+            .toList();
     }
 
     // 🔥 ENABLE / DISABLE
     public User toggleStatus(Long id, boolean status) {
+        User user = repo.findById(id).orElseThrow(() -> new java.util.NoSuchElementException("User not found"));
+        user.setEnabled(status);
+        return repo.save(user);
+    }
 
-        User user = repo.findById(id).orElse(null);
-
-        if (user != null) {
-            user.setEnabled(status);
-            return repo.save(user);
+    public User updateRole(Long id, String role) {
+        if (!hotelOperationsService.isKnownRole(role)) {
+            throw new IllegalArgumentException("Role is not recognized");
         }
+        User user = repo.findById(id).orElseThrow(() -> new java.util.NoSuchElementException("User not found"));
+        user.setRole(role.trim().toUpperCase(java.util.Locale.ROOT));
+        return repo.save(user);
+    }
 
-        return null;
+    public UserDto toUserDto(User user) {
+        return toDto(user);
+    }
+
+    private static UserDto toDto(User user) {
+        return new UserDto(
+                user.getId(),
+                user.getUsername(),
+                user.getRole(),
+                user.isEnabled(),
+                user.getLastLogin(),
+                user.getCreatedAt());
     }
 
     public void enableUser(Long id) {

@@ -39,7 +39,8 @@ public class AuthController {
 
         Map<String, Object> res = new HashMap<>();
 
-        if (user != null && passwordEncoder.matches(req.getPassword(), user.getPassword())) {
+        if (user != null && user.isEnabled()
+                && passwordEncoder.matches(req.getPassword(), user.getPassword())) {
 
             String token = jwtUtil.generateToken(
                     user.getUsername(),

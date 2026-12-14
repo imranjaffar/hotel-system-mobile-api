@@ -3,6 +3,7 @@ package com.aurelia.hotel.utility;
 import org.aspectj.lang.ProceedingJoinPoint;
 import org.aspectj.lang.annotation.Around;
 import org.aspectj.lang.annotation.Aspect;
+import org.aspectj.lang.annotation.Pointcut;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.stereotype.Component;
@@ -14,10 +15,14 @@ public class LoggingAspect {
     private static final Logger log =
             LoggerFactory.getLogger(LoggingAspect.class);
 
-    @Around(
-        "execution(* com.rest.controller..*(..)) || " +
-        "execution(* com.rest.service..*(..))"
+    @Pointcut(
+        "execution(* com.aurelia.hotel.controller..*(..)) || " +
+        "execution(* com.aurelia.hotel.service..*(..))"
     )
+    public void applicationLayer() {
+    }
+
+    @Around("applicationLayer()")
     public Object logExecution(
             ProceedingJoinPoint joinPoint
     ) throws Throwable {
@@ -55,7 +60,7 @@ public class LoggingAspect {
 
             return result;
 
-        } catch (Exception ex) {
+        } catch (Throwable ex) {
 
             long executionTime =
                     System.currentTimeMillis() - startTime;

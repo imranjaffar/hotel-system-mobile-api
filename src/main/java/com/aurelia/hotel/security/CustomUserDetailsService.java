@@ -30,8 +30,13 @@ public class CustomUserDetailsService implements UserDetailsService {
         return new org.springframework.security.core.userdetails.User(
                 user.getUsername(),
                 user.getPassword(),
+                user.isEnabled(),
+                true,
+                true,
+                true,
                 Collections.singleton(
-                        new org.springframework.security.core.authority.SimpleGrantedAuthority(user.getRole())
+                        new org.springframework.security.core.authority.SimpleGrantedAuthority(
+                                user.getRole().trim().toUpperCase(java.util.Locale.ROOT))
                 )
         );
     }

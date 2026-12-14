@@ -3,6 +3,7 @@ package com.aurelia.hotel.model;
 import java.math.BigDecimal;
 import java.math.RoundingMode;
 import java.time.Instant;
+import java.time.LocalDate;
 import java.util.List;
 
 public class HotelModels {
@@ -112,6 +113,85 @@ public class HotelModels {
         List<Room> rooms,
         List<Reservation> reservations,
         List<FolioItem> folioItems
+    ) {}
+
+    public record MaintenanceAsset(
+        String id,
+        String name,
+        String category,
+        String roomNumber,
+        String status,
+        String notes,
+        Instant createdAt,
+        Instant updatedAt
+    ) {}
+
+    public record MaintenanceTicket(
+        String id,
+        String roomNumber,
+        String assetId,
+        String assetName,
+        String title,
+        String description,
+        String priority,
+        String status,
+        String assignedTo,
+        Instant openedAt,
+        Instant completedAt
+    ) {}
+
+    public record GuestProfile(
+        String id,
+        String identityKey,
+        String guestName,
+        String guestPhone,
+        String guestEmail,
+        String loyaltyTier,
+        List<String> preferences,
+        String notes,
+        Instant createdAt,
+        Instant updatedAt
+    ) {}
+
+    public record GuestCrmRecord(
+        GuestProfile profile,
+        List<Reservation> visits,
+        int totalNights,
+        BigDecimal totalSpendInr
+    ) {}
+
+    public record AuditLogEntry(
+        String id,
+        Instant timestamp,
+        String actor,
+        String category,
+        String action,
+        String summary,
+        String entityId
+    ) {}
+
+    public record NightAuditRecord(
+        String id,
+        LocalDate businessDate,
+        Instant runAt,
+        String runBy,
+        int arrivals,
+        int departures,
+        int inHouseGuests,
+        int dirtyRooms,
+        int openMaintenanceTickets,
+        BigDecimal outstandingBalanceInr
+    ) {}
+
+    public record RoleDefinition(
+        String name,
+        List<String> permissions
+    ) {}
+
+    public record PermissionDefinition(
+        String key,
+        String label,
+        String description
     ) {}
 
     public record PropertySnapshot(

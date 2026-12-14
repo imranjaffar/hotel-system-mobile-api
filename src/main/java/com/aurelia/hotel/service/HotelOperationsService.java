@@ -1,5 +1,7 @@
 package com.aurelia.hotel.service;
 
+import com.aurelia.hotel.dto.CheckoutRequest;
+import com.aurelia.hotel.dto.CheckoutResponse;
 import com.aurelia.hotel.model.HotelModels;
 import com.aurelia.hotel.model.HotelModels.*;
 import com.aurelia.hotel.model.HotelState;
@@ -7,6 +9,9 @@ import com.aurelia.hotel.persistence.HotelStateEntity;
 import com.aurelia.hotel.persistence.HotelStateRepository;
 import jakarta.annotation.PostConstruct;
 import org.springframework.dao.DataAccessException;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.security.core.Authentication;
+import org.springframework.security.core.context.SecurityContextHolder;
 import org.springframework.stereotype.Service;
 import org.springframework.web.servlet.mvc.method.annotation.SseEmitter;
 import tools.jackson.core.JacksonException;
@@ -24,24 +29,61 @@ import java.util.concurrent.CopyOnWriteArrayList;
 public class HotelOperationsService {
 
     private static final String STATE_ID = "default";
+    private static final List<PermissionDefinition> PERMISSION_CATALOG = List.of(
+        new PermissionDefinition("dashboard.view", "Dashboard", "View property overview and room state."),
+        new PermissionDefinition("rooms.view", "Room inventory", "View room inventory and room rack."),
+        new PermissionDefinition("rooms.manage", "Manage rooms", "Create, edit, and remove rooms and rates."),
+        new PermissionDefinition("reservations.manage", "Manage bookings", "Create bookings and check guests in."),
+        new PermissionDefinition("inHouse.manage", "In-house operations", "Extend stays and move checked-in guests."),
+        new PermissionDefinition("checkout.manage", "Checkout", "Settle folios and check guests out."),
+        new PermissionDefinition("billing.view", "View billing", "View guest folios and bills."),
+        new PermissionDefinition("billing.manage", "Manage billing", "Post charges and settle folios."),
+        new PermissionDefinition("rates.manage", "Manage rates", "Change property and room tariffs."),
+        new PermissionDefinition("settings.manage", "Manage settings", "Edit property settings and catalogs."),
+        new PermissionDefinition("housekeeping.manage", "Housekeeping", "Assign rooms and update housekeeping status."),
+        new PermissionDefinition("maintenance.view", "View maintenance", "View maintenance tickets and assets."),
+        new PermissionDefinition("maintenance.manage", "Manage maintenance", "Create, assign, and complete maintenance tickets."),
+        new PermissionDefinition("crm.view", "View guest CRM", "View guest profiles, visits, and loyalty summaries."),
+        new PermissionDefinition("crm.manage", "Manage guest CRM", "Edit guest preferences and CRM notes."),
+        new PermissionDefinition("reports.view", "View reports", "View operational and audit reports."),
+        new PermissionDefinition("audit.view", "View audit log", "Review tracked changes and payment actions."),
+        new PermissionDefinition("nightAudit.run", "Run night audit", "Review and record the daily night audit."),
+        new PermissionDefinition("administration.manage", "Administration", "Manage users, roles, and permissions.")
+    );
 
     private final HotelStateRepository stateRepository;
     private final ObjectMapper objectMapper;
-    private String propertyName = "";
-    private String propertyGstin = "";
-    private String propertyAddress = "";
-    private GstConfig gstConfig;
-    private PropertyCatalog catalog = emptyCatalog();
+    String propertyName = "";
+    String propertyGstin = "";
+    String propertyAddress = "";
+    GstConfig gstConfig;
+    PropertyCatalog catalog = emptyCatalog();
 
-    private final List<Room> rooms = new CopyOnWriteArrayList<>();
+    final List<Room> rooms = new CopyOnWriteArrayList<>();
     private final List<Reservation> reservations = new CopyOnWriteArrayList<>();
     private final List<FolioItem> folioItems = new CopyOnWriteArrayList<>();
+    private final List<MaintenanceAsset> maintenanceAssets = new CopyOnWriteArrayList<>();
+    private final List<MaintenanceTicket> maintenanceTickets = new CopyOnWriteArrayList<>();
+    private final List<GuestProfile> guestProfiles = new CopyOnWriteArrayList<>();
+    private final List<AuditLogEntry> auditLog = new CopyOnWriteArrayList<>();
+    private final List<NightAuditRecord> nightAudits = new CopyOnWriteArrayList<>();
+    private final List<RoleDefinition> roleDefinitions = new CopyOnWriteArrayList<>();
     private final List<SseEmitter> emitters = new CopyOnWriteArrayList<>();
     private AuditBaseline auditBaseline;
+    private final RoomOperationsService roomOperationsService;
 
-    public HotelOperationsService(HotelStateRepository stateRepository, ObjectMapper objectMapper) {
+    @Autowired
+    public HotelOperationsService(
+            HotelStateRepository stateRepository,
+            ObjectMapper objectMapper,
+            RoomOperationsService roomOperationsService) {
         this.stateRepository = stateRepository;
         this.objectMapper = objectMapper;
+        this.roomOperationsService = roomOperationsService;
+    }
+
+    public HotelOperationsService(HotelStateRepository stateRepository, ObjectMapper objectMapper) {
+        this(stateRepository, objectMapper, new RoomOperationsService());
     }
 
     private static PropertyCatalog emptyCatalog() {
@@ -50,6 +92,107 @@ public class HotelOperationsService {
             new ArrayList<>(), new ArrayList<>(), new ArrayList<>(), new ArrayList<>(),
             new ArrayList<>(), new ArrayList<>(), new ArrayList<>(), new ArrayList<>(),
             new ArrayList<>()
+        );
+    }
+
+    public List<PermissionDefinition> getPermissionDefinitions() {
+        return PERMISSION_CATALOG;
+    }
+
+    public synchronized List<RoleDefinition> getRoleDefinitions() {
+        if (roleDefinitions.isEmpty()) {
+            roleDefinitions.addAll(defaultRoleDefinitions());
+            persistState();
+        }
+        return roleDefinitions.stream()
+            .map(role -> new RoleDefinition(role.name(), List.copyOf(role.permissions())))
+            .toList();
+    }
+
+    public synchronized RoleDefinition updateRolePermissions(String name, List<String> permissions) {
+        String roleName = normalizeRole(name);
+        if (roleName.equals("ADMIN")) {
+            throw new IllegalArgumentException("The Admin role always retains full access");
+        }
+        getRoleDefinitions();
+        if (roleDefinitions.stream().noneMatch(role -> normalizeRole(role.name()).equals(roleName))) {
+            throw new NoSuchElementException("Role not found: " + name);
+        }
+        Set<String> validKeys = PERMISSION_CATALOG.stream()
+            .map(PermissionDefinition::key)
+            .collect(java.util.stream.Collectors.toSet());
+        LinkedHashSet<String> requested = new LinkedHashSet<>(permissions == null ? List.of() : permissions);
+        if (!validKeys.containsAll(requested)) {
+            throw new IllegalArgumentException("One or more permission keys are invalid");
+        }
+        for (int i = 0; i < roleDefinitions.size(); i++) {
+            RoleDefinition role = roleDefinitions.get(i);
+            if (normalizeRole(role.name()).equals(roleName)) {
+                RoleDefinition updated = new RoleDefinition(roleName, List.copyOf(requested));
+                roleDefinitions.set(i, updated);
+                recordAudit("Administration", "Permissions Updated", "Updated permissions for " + roleName, roleName);
+                persistState();
+                return updated;
+            }
+        }
+        throw new NoSuchElementException("Role not found: " + name);
+    }
+
+    public boolean hasRolePermission(String roleName, String permission) {
+        String normalizedRole = normalizeRole(roleName);
+        if (normalizedRole.equals("ADMIN")) return true;
+        return getRoleDefinitions().stream()
+            .filter(role -> normalizeRole(role.name()).equals(normalizedRole))
+            .anyMatch(role -> role.permissions().contains(permission));
+    }
+
+    public List<String> getPermissionsForRole(String roleName) {
+        String normalizedRole = normalizeRole(roleName);
+        if (normalizedRole.equals("ADMIN")) {
+            return PERMISSION_CATALOG.stream().map(PermissionDefinition::key).toList();
+        }
+        return getRoleDefinitions().stream()
+            .filter(role -> normalizeRole(role.name()).equals(normalizedRole))
+            .findFirst()
+            .map(role -> List.copyOf(role.permissions()))
+            .orElse(List.of());
+    }
+
+    public boolean isKnownRole(String roleName) {
+        String normalized = normalizeRole(roleName);
+        return getRoleDefinitions().stream()
+            .anyMatch(role -> normalizeRole(role.name()).equals(normalized));
+    }
+
+    private String normalizeRole(String roleName) {
+        if (roleName == null) return "";
+        String normalized = roleName.trim().toUpperCase(Locale.ROOT);
+        return normalized.equals("STAFF") ? "MANAGER" : normalized;
+    }
+
+    private List<RoleDefinition> defaultRoleDefinitions() {
+        List<String> all = PERMISSION_CATALOG.stream()
+            .map(PermissionDefinition::key)
+            .toList();
+        List<String> manager = all.stream()
+            .filter(permission -> !permission.equals("administration.manage"))
+            .toList();
+        return List.of(
+            new RoleDefinition("ADMIN", all),
+            new RoleDefinition("MANAGER", manager),
+            new RoleDefinition("RECEPTION", List.of(
+                "dashboard.view", "rooms.view", "reservations.manage", "inHouse.manage",
+                "checkout.manage", "billing.view", "billing.manage", "crm.view",
+                "crm.manage", "maintenance.view", "reports.view"
+            )),
+            new RoleDefinition("HOUSEKEEPING", List.of(
+                "dashboard.view", "rooms.view", "housekeeping.manage",
+                "maintenance.view", "maintenance.manage"
+            )),
+            new RoleDefinition("ACCOUNTANT", List.of(
+                "dashboard.view", "rooms.view", "billing.view", "billing.manage",
+                "reports.view", "audit.view", "nightAudit.run"
+            ))
         );
     }
 
@@ -76,13 +219,28 @@ public class HotelOperationsService {
         if (state.reservations() != null) reservations.addAll(state.reservations());
         folioItems.clear();
         if (state.folioItems() != null) folioItems.addAll(state.folioItems());
+        maintenanceAssets.clear();
+        if (state.maintenanceAssets() != null) maintenanceAssets.addAll(state.maintenanceAssets());
+        maintenanceTickets.clear();
+        if (state.maintenanceTickets() != null) maintenanceTickets.addAll(state.maintenanceTickets());
+        guestProfiles.clear();
+        if (state.guestProfiles() != null) guestProfiles.addAll(state.guestProfiles());
+        auditLog.clear();
+        if (state.auditLog() != null) auditLog.addAll(state.auditLog());
+        nightAudits.clear();
+        if (state.nightAudits() != null) nightAudits.addAll(state.nightAudits());
+        roleDefinitions.clear();
+        if (state.roleDefinitions() != null) roleDefinitions.addAll(state.roleDefinitions());
         auditBaseline = state.auditBaseline();
     }
 
-    private void persistState() {
+    void persistState() {
         HotelState state = new HotelState(
             propertyName, propertyGstin, propertyAddress, gstConfig, catalog,
-            List.copyOf(rooms), List.copyOf(reservations), List.copyOf(folioItems), auditBaseline
+            List.copyOf(rooms), List.copyOf(reservations), List.copyOf(folioItems), auditBaseline,
+            List.copyOf(maintenanceAssets), List.copyOf(maintenanceTickets),
+            List.copyOf(guestProfiles), List.copyOf(auditLog), List.copyOf(nightAudits),
+            List.copyOf(roleDefinitions)
         );
         try {
             stateRepository.save(new HotelStateEntity(STATE_ID, objectMapper.writeValueAsString(state)));
@@ -91,6 +249,18 @@ public class HotelOperationsService {
         } catch (DataAccessException e) {
             throw new IllegalStateException("Could not persist hotel state", e);
         }
+    }
+
+    void recordAudit(String category, String action, String summary, String entityId) {
+        Authentication authentication = SecurityContextHolder.getContext().getAuthentication();
+        String actor = authentication == null || !authentication.isAuthenticated()
+            || "anonymousUser".equals(authentication.getName())
+            ? "system"
+            : authentication.getName();
+        auditLog.add(new AuditLogEntry(
+            UUID.randomUUID().toString(), Instant.now(), actor, category, action,
+            summary, entityId
+        ));
     }
 
     private void addIfAbsent(List<String> list, String value) {
@@ -102,7 +272,7 @@ public class HotelOperationsService {
         }
     }
 
-    private void registerDynamicRoomOptions(
+    void registerDynamicRoomOptions(
         String tier,
         String wing,
         String status,
@@ -136,7 +306,7 @@ public class HotelOperationsService {
         addIfAbsent(catalog.attendants(), attendant);
     }
 
-    private RoomTierDefinition findTierDef(String tierName) {
+    RoomTierDefinition findTierDef(String tierName) {
         if (tierName == null || tierName.isBlank()) return null;
         return catalog.roomTiers().stream()
             .filter(t -> t.name().equalsIgnoreCase(tierName.trim()))
@@ -205,7 +375,7 @@ public class HotelOperationsService {
         return emitter;
     }
 
-    private void broadcastSnapshot(String reason) {
+    void broadcastSnapshot(String reason) {
         PropertySnapshot snapshot = getSnapshot();
         for (SseEmitter emitter : emitters) {
             try {
@@ -216,223 +386,24 @@ public class HotelOperationsService {
         }
     }
 
-    public synchronized Room createRoom(Map<String, Object> body) {
-        String number = body.get("number") != null ? String.valueOf(body.get("number")).trim() : "";
-        if (number.isBlank()) {
-            throw new IllegalArgumentException("Room number is required");
-        }
-        boolean duplicate = rooms.stream().anyMatch(r -> r.number().equalsIgnoreCase(number));
-        if (duplicate) {
-            throw new IllegalStateException("Room " + number + " already exists");
-        }
-
-        String defaultTier = catalog.roomTiers().isEmpty() ? "" : catalog.roomTiers().get(0).name();
-        String tier = body.get("tier") instanceof String t && !t.isBlank() ? t.trim() : defaultTier;
-        if (tier.isBlank()) {
-            throw new IllegalArgumentException("Room tier is required when no room tiers are configured");
-        }
-        RoomTierDefinition tierDef = findTierDef(tier);
-
-        int floor = body.get("floor") instanceof Number fn ? fn.intValue() : inferFloor(number);
-        String defaultWing = (catalog.showHotelWing() && !catalog.wings().isEmpty()) ? catalog.wings().get(0) : "";
-        String wing = body.containsKey("wing")
-            ? (body.get("wing") != null ? String.valueOf(body.get("wing")).trim() : "")
-            : defaultWing;
-        BigDecimal nightlyRate = body.get("nightlyRate") instanceof Number rn && rn.doubleValue() >= 0
-            ? BigDecimal.valueOf(Math.round(rn.doubleValue()))
-            : (tierDef != null ? tierDef.defaultRateInr() : BigDecimal.ZERO);
-        Integer gstRateOverride = body.get("gstRateOverride") instanceof Number gn && gn.intValue() >= 0
-            ? gn.intValue()
-            : null;
-        int maxGuests = body.get("maxGuests") instanceof Number mg && mg.intValue() > 0
-            ? mg.intValue()
-            : (tierDef != null ? tierDef.defaultMaxGuests() : 0);
-        int sqm = body.get("sqm") instanceof Number sq && sq.intValue() > 0
-            ? sq.intValue()
-            : (tierDef != null ? tierDef.defaultSqm() : 0);
-
-        String defaultStatus = catalog.roomStatuses().isEmpty() ? "Available" : catalog.roomStatuses().get(0);
-        String status = body.get("status") instanceof String s && !s.isBlank() ? s.trim() : defaultStatus;
-        String defaultHk = catalog.housekeepingStates().isEmpty() ? "Inspected" : catalog.housekeepingStates().get(0);
-        String hk = body.get("housekeeping") instanceof String h && !h.isBlank() ? h.trim() : defaultHk;
-        String defaultAttendant = catalog.attendants().isEmpty() ? "Unassigned" : catalog.attendants().get(0);
-        String attendant = body.get("assignedAttendant") instanceof String a && !a.isBlank() ? a.trim() : defaultAttendant;
-
-        String wingPhoto = !wing.isBlank() && catalog.wingPhotos() != null ? catalog.wingPhotos().get(wing) : null;
-        String image = body.get("image") instanceof String img && !img.isBlank()
-            ? img.trim()
-            : (tierDef != null && tierDef.image() != null ? tierDef.image() : wingPhoto);
-
-        List<String> amenities = new ArrayList<>();
-        if (body.get("amenities") instanceof List<?> rawAmenities) {
-            for (Object item : rawAmenities) {
-                if (item != null && !String.valueOf(item).isBlank()) {
-                    amenities.add(String.valueOf(item).trim());
-                }
-            }
-        }
-        registerDynamicRoomOptions(tier, wing, status, hk, attendant, nightlyRate, sqm, maxGuests, image);
-
-        Room created = new Room(
-            number,
-            floor,
-            wing,
-            tier,
-            nightlyRate,
-            gstRateOverride,
-            maxGuests,
-            sqm,
-            status,
-            hk,
-            attendant,
-            null,
-            image,
-            amenities,
-            Instant.now()
-        );
-        rooms.add(created);
-        rooms.sort(Comparator.comparing(Room::number));
-        persistState();
-        broadcastSnapshot("room_created_" + number);
-        return created;
+    public Room createRoom(Map<String, Object> body) {
+        return roomOperationsService.createRoom(this, body);
     }
 
-    private int inferFloor(String roomNumber) {
-        String digits = roomNumber.replaceAll("[^0-9]", "");
-        if (digits.length() >= 3) {
-            return Integer.parseInt(digits.substring(0, 1));
-        }
-        return 1;
+    public Map<String, Object> deleteRoom(String roomNumber) {
+        return roomOperationsService.deleteRoom(this, roomNumber);
     }
 
-    public synchronized Map<String, Object> deleteRoom(String roomNumber) {
-        Room target = rooms.stream()
-            .filter(r -> r.number().equals(roomNumber))
-            .findFirst()
-            .orElseThrow(() -> new NoSuchElementException("Room not found: " + roomNumber));
-
-        if ("Occupied".equalsIgnoreCase(target.status()) || target.currentReservationId() != null) {
-            throw new IllegalStateException("Cannot delete room " + roomNumber + " while occupied or linked to an active booking");
-        }
-        rooms.remove(target);
-        persistState();
-        broadcastSnapshot("room_deleted_" + roomNumber);
-        return Map.of("deleted", true, "roomNumber", roomNumber);
+    public Room updateRoom(String roomNumber, Map<String, Object> body) {
+        return roomOperationsService.updateRoom(this, roomNumber, body);
     }
 
-    public synchronized Room updateRoom(String roomNumber, Map<String, Object> body) {
-        for (int i = 0; i < rooms.size(); i++) {
-            Room r = rooms.get(i);
-            if (!r.number().equals(roomNumber)) continue;
-
-            String nextStatus = body.get("status") instanceof String s && !s.isBlank()
-                ? s.trim()
-                : r.status();
-            String nextHk = body.get("housekeeping") instanceof String hk && !hk.isBlank()
-                ? hk.trim()
-                : r.housekeeping();
-
-            if (("Inspected".equalsIgnoreCase(nextHk) || "Clean".equalsIgnoreCase(nextHk))
-                && "Turnover".equalsIgnoreCase(nextStatus)) {
-                nextStatus = "Available";
-            }
-
-            BigDecimal nextRate = body.get("nightlyRate") instanceof Number n
-                ? BigDecimal.valueOf(Math.round(n.doubleValue()))
-                : r.nightlyRateInr();
-
-            Integer nextGstOverride = r.gstRateOverridePct();
-            if (body.containsKey("gstRateOverride")) {
-                Object raw = body.get("gstRateOverride");
-                nextGstOverride = (raw instanceof Number gn) ? gn.intValue() : null;
-            }
-
-            String nextTier = body.get("tier") instanceof String t && !t.isBlank()
-                ? t.trim()
-                : r.tier();
-            String nextWing = body.get("wing") instanceof String w ? w.trim() : r.wing();
-            int nextFloor = body.get("floor") instanceof Number fl && fl.intValue() > 0 ? fl.intValue() : r.floor();
-            int nextSqm = body.get("sqm") instanceof Number sq && sq.intValue() > 0 ? sq.intValue() : r.sqm();
-            int nextMaxGuests = body.get("maxGuests") instanceof Number mg && mg.intValue() > 0 ? mg.intValue() : r.maxGuests();
-            String nextAttendant = body.get("assignedAttendant") instanceof String att && !att.isBlank()
-                ? att.trim()
-                : r.assignedAttendant();
-            String nextImage = body.get("image") instanceof String img && !img.isBlank() ? img.trim() : r.image();
-
-            List<String> nextAmenities = r.amenities();
-            if (body.get("amenities") instanceof List<?> rawList) {
-                List<String> parsed = new ArrayList<>();
-                for (Object item : rawList) {
-                    if (item != null && !String.valueOf(item).isBlank()) parsed.add(String.valueOf(item).trim());
-                }
-                nextAmenities = List.copyOf(parsed);
-            }
-
-            registerDynamicRoomOptions(nextTier, nextWing, nextStatus, nextHk, nextAttendant, nextRate, nextSqm, nextMaxGuests, nextImage);
-
-            Room updated = new Room(
-                r.number(), nextFloor, nextWing, nextTier, nextRate, nextGstOverride,
-                nextMaxGuests, nextSqm, nextStatus, nextHk, nextAttendant, r.currentReservationId(),
-                nextImage, nextAmenities, Instant.now()
-            );
-            rooms.set(i, updated);
-            persistState();
-            broadcastSnapshot("room_" + roomNumber + "_updated");
-            return updated;
-        }
-        throw new NoSuchElementException("Room not found: " + roomNumber);
-    }
-
-    public synchronized Map<String, Object> bulkUpdateTierRate(Map<String, Object> body) {
-        String tier = body.get("tier") != null ? String.valueOf(body.get("tier")).trim() : "";
-        if (tier.isBlank()) {
-            throw new IllegalArgumentException("Room tier/category is required");
-        }
-        Number rateNum = (Number) body.get("nightlyRate");
-        if (rateNum == null || rateNum.doubleValue() < 0) {
-            throw new IllegalArgumentException("Valid nightlyRate is required");
-        }
-        BigDecimal nextRate = BigDecimal.valueOf(Math.round(rateNum.doubleValue()));
-        boolean hasOverrideKey = body.containsKey("gstRateOverride");
-        Object rawOverride = body.get("gstRateOverride");
-        Integer overridePct = (rawOverride instanceof Number n) ? n.intValue() : null;
-
-        int updatedCount = 0;
-        Instant now = Instant.now();
-        for (int i = 0; i < rooms.size(); i++) {
-            Room r = rooms.get(i);
-            if (r.tier().equalsIgnoreCase(tier)) {
-                Integer nextGst = hasOverrideKey ? overridePct : r.gstRateOverridePct();
-                rooms.set(i, new Room(
-                    r.number(), r.floor(), r.wing(), r.tier(), nextRate, nextGst,
-                    r.maxGuests(), r.sqm(), r.status(), r.housekeeping(), r.assignedAttendant(),
-                    r.currentReservationId(), r.image(), r.amenities(), now
-                ));
-                updatedCount++;
-            }
-        }
-
-        List<RoomTierDefinition> updatedTiers = new ArrayList<>();
-        for (RoomTierDefinition def : catalog.roomTiers()) {
-            if (def.name().equalsIgnoreCase(tier)) {
-                updatedTiers.add(new RoomTierDefinition(def.name(), nextRate, def.rackRateInr(), def.defaultSqm(), def.defaultMaxGuests(), def.image()));
-            } else {
-                updatedTiers.add(def);
-            }
-        }
-        this.catalog = new PropertyCatalog(
-            updatedTiers, catalog.wings(), catalog.wingPhotos(), catalog.showHotelWing(),
-            catalog.roomStatuses(), catalog.housekeepingStates(),
-            catalog.idTypes(), catalog.loyaltyTiers(), catalog.bookingSources(), catalog.paymentMethods(),
-            catalog.folioCategories(), catalog.attendants(), catalog.gstSlabsPct()
-        );
-
-        persistState();
-        broadcastSnapshot("bulk_rate_" + tier);
-        return Map.of("updatedCount", updatedCount, "tier", tier, "nightlyRate", nextRate);
+    public Map<String, Object> bulkUpdateTierRate(Map<String, Object> body) {
+        return roomOperationsService.bulkUpdateTierRate(this, body);
     }
 
     public synchronized Map<String, Object> updatePropertySettings(Map<String, Object> body) {
+        GstConfig previousGstConfig = gstConfig;
         if (gstConfig == null && body.get("gstConfig") instanceof Map<?, ?> cfg) {
             for (String key : List.of(
                 "lowSlabMax", "midSlabMax", "midSlabRate", "highSlabRate", "diningGstRate", "spaGstRate"
@@ -466,6 +437,9 @@ public class HotelOperationsService {
                 ? n.intValue() : gstConfig.spaGstRatePct();
             this.gstConfig = new GstConfig(low, mid, midRate, highRate, diningRate, spaRate);
         }
+        if (!Objects.equals(previousGstConfig, gstConfig)) {
+            recordAudit("Rate Changes", "Tax Rates Updated", "Updated property GST rates", "property");
+        }
         persistState();
         broadcastSnapshot("property_settings_updated");
         Map<String, Object> settings = new LinkedHashMap<>();
@@ -478,6 +452,7 @@ public class HotelOperationsService {
 
     @SuppressWarnings("unchecked")
     public synchronized PropertyCatalog updateCatalog(Map<String, Object> body) {
+        List<RoomTierDefinition> previousRoomTiers = catalog.roomTiers();
         List<RoomTierDefinition> roomTiers = catalog.roomTiers();
         if (body.get("roomTiers") instanceof List<?> rawTiers) {
             List<RoomTierDefinition> nextTiers = new ArrayList<>();
@@ -574,9 +549,31 @@ public class HotelOperationsService {
             extractStringList(body, "attendants", catalog.attendants(), false),
             slabs
         );
+        if (hasTierRateChanges(previousRoomTiers, roomTiers)) {
+            recordAudit("Rate Changes", "Room Tier Rates Updated", "Updated room tier tariff rates", "room-tiers");
+        }
         persistState();
         broadcastSnapshot("catalog_updated");
         return this.catalog;
+    }
+
+    private boolean hasTierRateChanges(
+            List<RoomTierDefinition> previous,
+            List<RoomTierDefinition> current) {
+        Map<String, RoomTierDefinition> previousByName = new HashMap<>();
+        for (RoomTierDefinition tier : previous) {
+            previousByName.put(tier.name().toLowerCase(Locale.ROOT), tier);
+        }
+        if (previous.size() != current.size()) return true;
+        for (RoomTierDefinition tier : current) {
+            RoomTierDefinition old = previousByName.get(tier.name().toLowerCase(Locale.ROOT));
+            if (old == null
+                    || old.defaultRateInr().compareTo(tier.defaultRateInr()) != 0
+                    || old.rackRateInr().compareTo(tier.rackRateInr()) != 0) {
+                return true;
+            }
+        }
+        return false;
     }
 
     private List<String> extractStringList(Map<String, Object> body, String key, List<String> fallback, boolean allowEmpty) {
@@ -630,6 +627,25 @@ public class HotelOperationsService {
         }
 
         String requestedRoom = body.get("roomNumber") instanceof String rn && !rn.isBlank() ? rn.trim() : null;
+        Room roomToReserve = null;
+        if (requestedRoom != null) {
+            roomToReserve = rooms.stream()
+                .filter(r -> r.number().equalsIgnoreCase(requestedRoom))
+                .findFirst()
+                .orElseThrow(() -> new NoSuchElementException("Room not found: " + requestedRoom));
+            if (roomToReserve.currentReservationId() != null
+                || !"Available".equalsIgnoreCase(roomToReserve.status())) {
+                throw new IllegalStateException(
+                    "Room " + roomToReserve.number() + " is unavailable or already assigned"
+                );
+            }
+            if (!"Any Available".equalsIgnoreCase(roomTier)
+                && !roomToReserve.tier().equalsIgnoreCase(roomTier)) {
+                throw new IllegalStateException(
+                    "Room " + roomToReserve.number() + " does not match the requested room type"
+                );
+            }
+        }
         String code = UUID.randomUUID().toString().substring(0, 8).toUpperCase(Locale.ROOT);
         Reservation created = new Reservation(
             UUID.randomUUID().toString(),
@@ -643,7 +659,7 @@ public class HotelOperationsService {
             loyaltyTier,
             source,
             roomTier,
-            requestedRoom,
+            roomToReserve != null ? roomToReserve.number() : null,
             checkInDate,
             checkOutDate,
             nights,
@@ -655,6 +671,20 @@ public class HotelOperationsService {
             null
         );
         reservations.add(0, created);
+        ensureGuestProfile(created);
+        if (roomToReserve != null) {
+            int roomIdx = rooms.indexOf(roomToReserve);
+            rooms.set(roomIdx, new Room(
+                roomToReserve.number(), roomToReserve.floor(), roomToReserve.wing(),
+                roomToReserve.tier(), roomToReserve.nightlyRateInr(),
+                roomToReserve.gstRateOverridePct(), roomToReserve.maxGuests(),
+                roomToReserve.sqm(), "Reserved", roomToReserve.housekeeping(),
+                roomToReserve.assignedAttendant(), created.id(), roomToReserve.image(),
+                roomToReserve.amenities(), Instant.now()
+            ));
+            recordAudit("Room Updates", "Room Reserved", "Reserved room " + roomToReserve.number(), roomToReserve.number());
+        }
+        recordAudit("Booking Changes", "Booking Created", "Created booking " + code + " for " + guestName, created.id());
         persistState();
         broadcastSnapshot("reservation_created_" + code);
         return created;
@@ -673,12 +703,24 @@ public class HotelOperationsService {
         if ("Checked-In".equalsIgnoreCase(res.stage())) return res;
 
         boolean anyTier = res.roomTier() == null || res.roomTier().isBlank() || "Any Available".equalsIgnoreCase(res.roomTier());
-        String targetRoom = (preferredRoom != null && !preferredRoom.isBlank()) ? preferredRoom : res.roomNumber();
+        if (res.roomNumber() != null && preferredRoom != null && !preferredRoom.isBlank()
+            && !res.roomNumber().equalsIgnoreCase(preferredRoom.trim())) {
+            throw new IllegalStateException(
+                "Reservation " + res.confirmationCode() + " is already assigned to room " + res.roomNumber()
+            );
+        }
+        String targetRoom = res.roomNumber() != null
+            ? res.roomNumber()
+            : ((preferredRoom != null && !preferredRoom.isBlank()) ? preferredRoom.trim() : null);
 
         Room matched = rooms.stream()
             .filter(r -> (anyTier || r.tier().equalsIgnoreCase(res.roomTier()))
-                && (targetRoom == null || targetRoom.isBlank() || r.number().equals(targetRoom))
-                && ("Available".equalsIgnoreCase(r.status()) || "Reserved".equalsIgnoreCase(r.status()))
+                && (targetRoom == null || r.number().equalsIgnoreCase(targetRoom))
+                && ((r.currentReservationId() == null
+                        && "Available".equalsIgnoreCase(r.status()))
+                    || (res.id().equals(r.currentReservationId())
+                        && ("Available".equalsIgnoreCase(r.status())
+                            || "Reserved".equalsIgnoreCase(r.status()))))
                 && ("Inspected".equalsIgnoreCase(r.housekeeping()) || "Clean".equalsIgnoreCase(r.housekeeping())))
             .sorted(Comparator.comparing((Room r) -> !"Inspected".equalsIgnoreCase(r.housekeeping())).thenComparing(Room::floor, Comparator.reverseOrder()))
             .findFirst()
@@ -707,6 +749,8 @@ public class HotelOperationsService {
         ));
 
         postInitialGstFolio(checkedIn, matched);
+        recordAudit("Booking Changes", "Guest Checked In", "Checked in " + checkedIn.guestName() + " to room " + matched.number(), checkedIn.id());
+        recordAudit("Room Updates", "Room Occupied", "Assigned room " + matched.number() + " to " + checkedIn.guestName(), matched.number());
         persistState();
         broadcastSnapshot("auto_checkin_" + checkedIn.confirmationCode());
         return checkedIn;
@@ -734,6 +778,155 @@ public class HotelOperationsService {
                 "Room GST " + gstPct + "% (" + (gstPct / 2.0) + "% CGST + " + (gstPct / 2.0) + "% SGST)",
                 "996311", 1, gstAmount, gstAmount, null, now
             ));
+        }
+        recordAudit("Payment Actions", "Initial Room Charge Posted", "Posted room charge and GST for " + res.guestName(), res.id());
+    }
+
+    public synchronized Reservation extendStay(String reservationId, int additionalNights) {
+        if (additionalNights <= 0) {
+            throw new IllegalArgumentException("Additional nights must be positive");
+        }
+
+        int reservationIndex = findReservationIndex(reservationId);
+        Reservation reservation = reservations.get(reservationIndex);
+        requireCheckedIn(reservation);
+        LocalDate extendedCheckout = LocalDate.parse(reservation.checkOutDate())
+            .plusDays(additionalNights);
+        int extendedNights = Math.addExact(reservation.nights(), additionalNights);
+        Room room = rooms.stream()
+            .filter(candidate -> candidate.number().equalsIgnoreCase(reservation.roomNumber()))
+            .findFirst()
+            .orElseThrow(() -> new NoSuchElementException("Assigned room not found"));
+
+        Reservation extended = new Reservation(
+            reservation.id(), reservation.confirmationCode(), reservation.guestName(),
+            reservation.guestPhone(), reservation.guestEmail(), reservation.idType(),
+            reservation.idLast4(), reservation.companyGstin(), reservation.loyaltyTier(),
+            reservation.source(), reservation.roomTier(), reservation.roomNumber(),
+            reservation.checkInDate(), extendedCheckout.toString(), extendedNights,
+            reservation.nightlyRateInr(), reservation.stage(), reservation.idVerified(),
+            reservation.cardOrUpiPreAuth(), reservation.digitalKeyIssued(),
+            reservation.digitalKeyCode()
+        );
+
+        BigDecimal roomCharge = reservation.nightlyRateInr()
+            .multiply(BigDecimal.valueOf(additionalNights))
+            .setScale(2, RoundingMode.HALF_UP);
+        Instant now = Instant.now();
+        folioItems.add(new FolioItem(
+            "fi-" + System.nanoTime() + "-extension", reservationId, "Room Charge",
+            "Extended stay: Room " + room.number() + " (" + additionalNights + " Nights)",
+            "996311", additionalNights, reservation.nightlyRateInr(), roomCharge, null, now
+        ));
+
+        BigDecimal gstRate = HotelModels.calculateRoomGstRate(
+            reservation.nightlyRateInr(), gstConfig, room.gstRateOverridePct()
+        );
+        BigDecimal gstAmount = HotelModels.computeGstAmount(roomCharge, gstRate);
+        if (gstAmount.compareTo(BigDecimal.ZERO) > 0) {
+            int gstPct = gstRate.multiply(BigDecimal.valueOf(100))
+                .setScale(0, RoundingMode.HALF_UP)
+                .intValue();
+            folioItems.add(new FolioItem(
+                "fi-" + System.nanoTime() + "-extension-gst", reservationId,
+                "CGST / SGST",
+                "Extended stay room GST " + gstPct + "%",
+                "996311", 1, gstAmount, gstAmount, null, now
+            ));
+        }
+
+        reservations.set(reservationIndex, extended);
+        recordAudit("Booking Changes", "Stay Extended", "Extended stay by " + additionalNights + " night(s)", reservationId);
+        persistState();
+        broadcastSnapshot("stay_extended_" + extended.confirmationCode());
+        return extended;
+    }
+
+    public synchronized Reservation moveReservation(String reservationId, String roomNumber) {
+        if (roomNumber == null || roomNumber.isBlank()) {
+            throw new IllegalArgumentException("Destination room number is required");
+        }
+        String destinationRoomNumber = roomNumber.trim();
+        int reservationIndex = findReservationIndex(reservationId);
+        Reservation reservation = reservations.get(reservationIndex);
+        requireCheckedIn(reservation);
+        if (destinationRoomNumber.equalsIgnoreCase(reservation.roomNumber())) {
+            throw new IllegalArgumentException(
+                "Guest is already assigned to room " + destinationRoomNumber
+            );
+        }
+
+        int sourceIndex = -1;
+        int destinationIndex = -1;
+        for (int i = 0; i < rooms.size(); i++) {
+            Room room = rooms.get(i);
+            if (room.number().equalsIgnoreCase(reservation.roomNumber())) sourceIndex = i;
+            if (room.number().equalsIgnoreCase(destinationRoomNumber)) destinationIndex = i;
+        }
+        if (sourceIndex < 0) {
+            throw new NoSuchElementException("Currently assigned room not found");
+        }
+        if (destinationIndex < 0) {
+            throw new NoSuchElementException("Destination room not found: " + destinationRoomNumber);
+        }
+
+        Room source = rooms.get(sourceIndex);
+        Room destination = rooms.get(destinationIndex);
+        if (!reservationId.equals(source.currentReservationId())) {
+            throw new IllegalStateException("Reservation is not linked to its current room");
+        }
+        if (destination.currentReservationId() != null
+                || !"Available".equalsIgnoreCase(destination.status())) {
+            throw new IllegalStateException("Destination room is not available");
+        }
+        if (!"Clean".equalsIgnoreCase(destination.housekeeping())
+                && !"Inspected".equalsIgnoreCase(destination.housekeeping())) {
+            throw new IllegalStateException("Destination room is not clean and ready");
+        }
+
+        Instant now = Instant.now();
+        rooms.set(sourceIndex, new Room(
+            source.number(), source.floor(), source.wing(), source.tier(),
+            source.nightlyRateInr(), source.gstRateOverridePct(), source.maxGuests(),
+            source.sqm(), "Available", "Dirty", source.assignedAttendant(), null,
+            source.image(), source.amenities(), now
+        ));
+        rooms.set(destinationIndex, new Room(
+            destination.number(), destination.floor(), destination.wing(),
+            destination.tier(), destination.nightlyRateInr(),
+            destination.gstRateOverridePct(), destination.maxGuests(),
+            destination.sqm(), "Occupied", destination.housekeeping(),
+            destination.assignedAttendant(), reservationId, destination.image(),
+            destination.amenities(), now
+        ));
+        Reservation moved = new Reservation(
+            reservation.id(), reservation.confirmationCode(), reservation.guestName(),
+            reservation.guestPhone(), reservation.guestEmail(), reservation.idType(),
+            reservation.idLast4(), reservation.companyGstin(), reservation.loyaltyTier(),
+            reservation.source(), destination.tier(), destination.number(),
+            reservation.checkInDate(), reservation.checkOutDate(), reservation.nights(),
+            reservation.nightlyRateInr(), reservation.stage(), reservation.idVerified(),
+            reservation.cardOrUpiPreAuth(), reservation.digitalKeyIssued(),
+            reservation.digitalKeyCode()
+        );
+        reservations.set(reservationIndex, moved);
+        recordAudit("Booking Changes", "Room Move", "Moved guest to room " + destination.number(), reservationId);
+        recordAudit("Room Updates", "Room Move", "Moved room assignment from " + source.number() + " to " + destination.number(), reservationId);
+        persistState();
+        broadcastSnapshot("room_moved_" + moved.confirmationCode());
+        return moved;
+    }
+
+    private int findReservationIndex(String reservationId) {
+        for (int i = 0; i < reservations.size(); i++) {
+            if (reservations.get(i).id().equals(reservationId)) return i;
+        }
+        throw new NoSuchElementException("Reservation not found: " + reservationId);
+    }
+
+    private void requireCheckedIn(Reservation reservation) {
+        if (!"Checked-In".equalsIgnoreCase(reservation.stage())) {
+            throw new IllegalStateException("Operation requires a checked-in guest");
         }
     }
 
@@ -773,6 +966,12 @@ public class HotelOperationsService {
             Instant.now()
         );
         folioItems.add(created);
+        recordAudit(
+            "Payment Actions",
+            isCredit ? "Payment Posted" : "Charge Posted",
+            description + " · " + totalAmount,
+            reservationId
+        );
         persistState();
         broadcastSnapshot("folio_item_" + reservationId);
         return created;
@@ -783,7 +982,7 @@ public class HotelOperationsService {
             .filter(f -> f.reservationId().equals(reservationId))
             .map(FolioItem::amountInr)
             .reduce(BigDecimal.ZERO, BigDecimal::add);
-        if (balance.compareTo(BigDecimal.ONE) <= 0) {
+        if (balance.compareTo(BigDecimal.valueOf(0.5)) <= 0) {
             throw new IllegalStateException("Folio already settled");
         }
         String defaultMethod = catalog.paymentMethods().isEmpty() ? "" : catalog.paymentMethods().get(0);
@@ -799,9 +998,308 @@ public class HotelOperationsService {
             chosenMethod, Instant.now()
         );
         folioItems.add(payment);
+        recordAudit("Payment Actions", "Folio Settled", "Settled folio using " + chosenMethod, reservationId);
         persistState();
         broadcastSnapshot("folio_settled_" + reservationId);
         return payment;
+    }
+
+    public synchronized List<MaintenanceAsset> getMaintenanceAssets() {
+        return maintenanceAssets.stream()
+            .sorted(Comparator.comparing(MaintenanceAsset::name, String.CASE_INSENSITIVE_ORDER))
+            .toList();
+    }
+
+    public synchronized MaintenanceAsset createMaintenanceAsset(Map<String, Object> body) {
+        String name = requiredText(body, "name");
+        String category = optionalText(body, "category", "General");
+        String roomNumber = optionalText(body, "roomNumber", null);
+        if (roomNumber != null && rooms.stream().noneMatch(room -> room.number().equalsIgnoreCase(roomNumber))) {
+            throw new NoSuchElementException("Room not found: " + roomNumber);
+        }
+        Instant now = Instant.now();
+        MaintenanceAsset asset = new MaintenanceAsset(
+            UUID.randomUUID().toString(), name, category, roomNumber,
+            optionalText(body, "status", "Active"),
+            optionalText(body, "notes", ""), now, now
+        );
+        maintenanceAssets.add(asset);
+        recordAudit("Maintenance", "Asset Created", "Created asset " + name, asset.id());
+        persistState();
+        return asset;
+    }
+
+    public synchronized MaintenanceAsset updateMaintenanceAsset(String assetId, Map<String, Object> body) {
+        int index = findMaintenanceAssetIndex(assetId);
+        MaintenanceAsset current = maintenanceAssets.get(index);
+        String nextRoom = body.containsKey("roomNumber")
+            ? optionalText(body, "roomNumber", null)
+            : current.roomNumber();
+        if (nextRoom != null && rooms.stream().noneMatch(room -> room.number().equalsIgnoreCase(nextRoom))) {
+            throw new NoSuchElementException("Room not found: " + nextRoom);
+        }
+        MaintenanceAsset updated = new MaintenanceAsset(
+            current.id(),
+            optionalText(body, "name", current.name()),
+            optionalText(body, "category", current.category()),
+            nextRoom,
+            optionalText(body, "status", current.status()),
+            optionalText(body, "notes", current.notes()),
+            current.createdAt(),
+            Instant.now()
+        );
+        maintenanceAssets.set(index, updated);
+        recordAudit("Maintenance", "Asset Updated", "Updated asset " + updated.name(), assetId);
+        persistState();
+        return updated;
+    }
+
+    public synchronized List<MaintenanceTicket> getMaintenanceTickets() {
+        return maintenanceTickets.stream()
+            .sorted(Comparator.comparing(MaintenanceTicket::openedAt).reversed())
+            .toList();
+    }
+
+    public synchronized MaintenanceTicket createMaintenanceTicket(Map<String, Object> body) {
+        String title = requiredText(body, "title");
+        String roomNumber = optionalText(body, "roomNumber", null);
+        if (roomNumber != null && rooms.stream().noneMatch(room -> room.number().equalsIgnoreCase(roomNumber))) {
+            throw new NoSuchElementException("Room not found: " + roomNumber);
+        }
+        String assetId = optionalText(body, "assetId", null);
+        MaintenanceAsset asset = assetId == null ? null : maintenanceAssets.get(findMaintenanceAssetIndex(assetId));
+        String assignedTo = optionalText(body, "assignedTo", null);
+        Instant now = Instant.now();
+        MaintenanceTicket ticket = new MaintenanceTicket(
+            UUID.randomUUID().toString(), roomNumber, assetId,
+            asset == null ? optionalText(body, "assetName", null) : asset.name(),
+            title, optionalText(body, "description", ""),
+            normalizePriority(optionalText(body, "priority", "Normal")),
+            assignedTo == null ? "Open" : "Assigned", assignedTo, now, null
+        );
+        maintenanceTickets.add(ticket);
+        recordAudit("Maintenance", "Ticket Opened", "Opened maintenance ticket: " + title, ticket.id());
+        persistState();
+        return ticket;
+    }
+
+    public synchronized MaintenanceTicket updateMaintenanceTicket(String ticketId, Map<String, Object> body) {
+        int index = findMaintenanceTicketIndex(ticketId);
+        MaintenanceTicket current = maintenanceTickets.get(index);
+        String assignedTo = body.containsKey("assignedTo")
+            ? optionalText(body, "assignedTo", null)
+            : current.assignedTo();
+        String status = optionalText(body, "status", current.status());
+        if (body.containsKey("assignedTo") && assignedTo != null && "Open".equalsIgnoreCase(status)) {
+            status = "Assigned";
+        }
+        if (!"Open".equalsIgnoreCase(status)
+                && !"Assigned".equalsIgnoreCase(status)
+                && !"Completed".equalsIgnoreCase(status)) {
+            throw new IllegalArgumentException("Ticket status must be Open, Assigned, or Completed");
+        }
+        Instant completedAt = "Completed".equalsIgnoreCase(status)
+            ? (current.completedAt() == null ? Instant.now() : current.completedAt())
+            : null;
+        MaintenanceTicket updated = new MaintenanceTicket(
+            current.id(), current.roomNumber(), current.assetId(), current.assetName(),
+            current.title(), current.description(),
+            normalizePriority(optionalText(body, "priority", current.priority())),
+            status, assignedTo, current.openedAt(), completedAt
+        );
+        maintenanceTickets.set(index, updated);
+        recordAudit("Maintenance", "Ticket Updated", "Updated ticket: " + updated.title() + " (" + status + ")", ticketId);
+        persistState();
+        return updated;
+    }
+
+    private int findMaintenanceAssetIndex(String assetId) {
+        for (int i = 0; i < maintenanceAssets.size(); i++) {
+            if (maintenanceAssets.get(i).id().equals(assetId)) return i;
+        }
+        throw new NoSuchElementException("Maintenance asset not found: " + assetId);
+    }
+
+    private int findMaintenanceTicketIndex(String ticketId) {
+        for (int i = 0; i < maintenanceTickets.size(); i++) {
+            if (maintenanceTickets.get(i).id().equals(ticketId)) return i;
+        }
+        throw new NoSuchElementException("Maintenance ticket not found: " + ticketId);
+    }
+
+    private String requiredText(Map<String, Object> body, String key) {
+        String value = body.get(key) == null ? "" : String.valueOf(body.get(key)).trim();
+        if (value.isBlank()) throw new IllegalArgumentException(key + " is required");
+        return value;
+    }
+
+    private String optionalText(Map<String, Object> body, String key, String fallback) {
+        if (!body.containsKey(key)) return fallback;
+        Object raw = body.get(key);
+        if (raw == null) return null;
+        String value = String.valueOf(raw).trim();
+        return value.isEmpty() ? null : value;
+    }
+
+    private String normalizePriority(String value) {
+        for (String priority : List.of("Low", "Normal", "High", "Urgent")) {
+            if (priority.equalsIgnoreCase(value)) return priority;
+        }
+        throw new IllegalArgumentException("Priority must be Low, Normal, High, or Urgent");
+    }
+
+    public synchronized List<GuestCrmRecord> getGuestCrmRecords() {
+        int previousCount = guestProfiles.size();
+        for (Reservation reservation : reservations) {
+            ensureGuestProfile(reservation);
+        }
+        if (guestProfiles.size() != previousCount) persistState();
+
+        List<GuestCrmRecord> records = new ArrayList<>();
+        for (GuestProfile profile : guestProfiles) {
+            List<Reservation> visits = reservations.stream()
+                .filter(reservation -> guestIdentityKey(reservation).equals(profile.identityKey()))
+                .sorted(Comparator.comparing(Reservation::checkInDate).reversed())
+                .toList();
+            Set<String> visitIds = visits.stream().map(Reservation::id).collect(java.util.stream.Collectors.toSet());
+            int totalNights = visits.stream().mapToInt(Reservation::nights).sum();
+            BigDecimal totalSpend = folioItems.stream()
+                .filter(item -> visitIds.contains(item.reservationId()))
+                .map(FolioItem::amountInr)
+                .filter(amount -> amount.compareTo(BigDecimal.ZERO) > 0)
+                .reduce(BigDecimal.ZERO, BigDecimal::add);
+            records.add(new GuestCrmRecord(profile, visits, totalNights, totalSpend));
+        }
+        return records.stream()
+            .sorted(Comparator.comparing(record -> record.profile().guestName(), String.CASE_INSENSITIVE_ORDER))
+            .toList();
+    }
+
+    public synchronized GuestProfile updateGuestProfile(String profileId, Map<String, Object> body) {
+        int index = -1;
+        for (int i = 0; i < guestProfiles.size(); i++) {
+            if (guestProfiles.get(i).id().equals(profileId)) {
+                index = i;
+                break;
+            }
+        }
+        if (index < 0) throw new NoSuchElementException("Guest profile not found: " + profileId);
+        GuestProfile current = guestProfiles.get(index);
+        List<String> preferences = current.preferences();
+        if (body.get("preferences") instanceof List<?> rawPreferences) {
+            preferences = rawPreferences.stream()
+                .filter(Objects::nonNull)
+                .map(String::valueOf)
+                .map(String::trim)
+                .filter(value -> !value.isBlank())
+                .distinct()
+                .toList();
+        }
+        GuestProfile updated = new GuestProfile(
+            current.id(), current.identityKey(),
+            optionalText(body, "guestName", current.guestName()),
+            optionalText(body, "guestPhone", current.guestPhone()),
+            optionalText(body, "guestEmail", current.guestEmail()),
+            optionalText(body, "loyaltyTier", current.loyaltyTier()),
+            preferences,
+            optionalText(body, "notes", current.notes()),
+            current.createdAt(), Instant.now()
+        );
+        if (updated.guestName() == null || updated.guestName().isBlank()) {
+            throw new IllegalArgumentException("Guest name is required");
+        }
+        guestProfiles.set(index, updated);
+        recordAudit("Guest CRM", "Profile Updated", "Updated profile for " + updated.guestName(), profileId);
+        persistState();
+        return updated;
+    }
+
+    private GuestProfile ensureGuestProfile(Reservation reservation) {
+        String identityKey = guestIdentityKey(reservation);
+        for (GuestProfile profile : guestProfiles) {
+            if (profile.identityKey().equals(identityKey)) return profile;
+        }
+        Instant now = Instant.now();
+        GuestProfile profile = new GuestProfile(
+            UUID.randomUUID().toString(), identityKey, reservation.guestName(),
+            reservation.guestPhone(), reservation.guestEmail(), reservation.loyaltyTier(),
+            List.of(), "", now, now
+        );
+        guestProfiles.add(profile);
+        return profile;
+    }
+
+    private String guestIdentityKey(Reservation reservation) {
+        if (reservation.guestEmail() != null && !reservation.guestEmail().isBlank()) {
+            return "email:" + reservation.guestEmail().trim().toLowerCase(Locale.ROOT);
+        }
+        String phone = reservation.guestPhone() == null
+            ? ""
+            : reservation.guestPhone().replaceAll("[^0-9]", "");
+        if (!phone.isBlank()) return "phone:" + phone;
+        return "name:" + reservation.guestName().trim().toLowerCase(Locale.ROOT);
+    }
+
+    public synchronized List<AuditLogEntry> getAuditLog() {
+        return auditLog.stream()
+            .sorted(Comparator.comparing(AuditLogEntry::timestamp).reversed())
+            .toList();
+    }
+
+    public synchronized List<NightAuditRecord> getNightAudits() {
+        return nightAudits.stream()
+            .sorted(Comparator.comparing(NightAuditRecord::runAt).reversed())
+            .toList();
+    }
+
+    public synchronized NightAuditRecord runNightAudit(LocalDate businessDate) {
+        LocalDate auditDate = businessDate == null ? LocalDate.now() : businessDate;
+        String date = auditDate.toString();
+        int arrivals = (int) reservations.stream()
+            .filter(reservation -> date.equals(reservation.checkInDate()))
+            .filter(reservation -> !"Checked-Out".equalsIgnoreCase(reservation.stage()))
+            .count();
+        int departures = (int) reservations.stream()
+            .filter(reservation -> date.equals(reservation.checkOutDate()))
+            .filter(reservation -> "Checked-In".equalsIgnoreCase(reservation.stage()))
+            .count();
+        int inHouse = (int) reservations.stream()
+            .filter(reservation -> "Checked-In".equalsIgnoreCase(reservation.stage()))
+            .count();
+        int dirtyRooms = (int) rooms.stream()
+            .filter(room -> "Dirty".equalsIgnoreCase(room.housekeeping())
+                || "Turnover".equalsIgnoreCase(room.status()))
+            .count();
+        int openTickets = (int) maintenanceTickets.stream()
+            .filter(ticket -> !"Completed".equalsIgnoreCase(ticket.status()))
+            .count();
+        Set<String> activeReservationIds = reservations.stream()
+            .filter(reservation -> "Checked-In".equalsIgnoreCase(reservation.stage()))
+            .map(Reservation::id)
+            .collect(java.util.stream.Collectors.toSet());
+        BigDecimal outstanding = folioItems.stream()
+            .filter(item -> activeReservationIds.contains(item.reservationId()))
+            .map(FolioItem::amountInr)
+            .reduce(BigDecimal.ZERO, BigDecimal::add)
+            .max(BigDecimal.ZERO);
+
+        NightAuditRecord record = new NightAuditRecord(
+            UUID.randomUUID().toString(), auditDate, Instant.now(), currentActor(),
+            arrivals, departures, inHouse, dirtyRooms, openTickets, outstanding
+        );
+        nightAudits.add(record);
+        recordAudit("Night Audit", "Audit Run", "Night audit completed for " + date, record.id());
+        persistState();
+        broadcastSnapshot("night_audit_" + date);
+        return record;
+    }
+
+    private String currentActor() {
+        Authentication authentication = SecurityContextHolder.getContext().getAuthentication();
+        return authentication == null || !authentication.isAuthenticated()
+                || "anonymousUser".equals(authentication.getName())
+            ? "system"
+            : authentication.getName();
     }
 
     public synchronized AuditBaseline captureAuditBaseline(String label) {
@@ -966,5 +1464,137 @@ public class HotelOperationsService {
             settled,
             HotelModels.amountInIndianWords(grossTotal)
         );
+    }
+
+    public synchronized CheckoutResponse completeCheckout(
+            String reservationId,
+            CheckoutRequest request) {
+
+        int reservationIndex = -1;
+
+        for (int i = 0; i < reservations.size(); i++) {
+
+            if (reservations.get(i)
+                    .id()
+                    .equals(reservationId)) {
+
+                reservationIndex = i;
+                break;
+            }
+        }
+
+        if (reservationIndex < 0) {
+
+            throw new NoSuchElementException(
+                    "Reservation not found");
+        }
+
+        Reservation reservation =
+                reservations.get(reservationIndex);
+
+        CustomerBillDto bill =
+                generateCustomerBill(
+                        reservationId);
+
+        if (!bill.settled()) {
+
+            throw new IllegalStateException(
+                    "Outstanding balance ₹"
+                            + bill.balancePayableInr());
+        }
+
+        String checkedOutAt = Instant.now().toString();
+        Reservation updatedReservation =
+                new Reservation(
+
+                        reservation.id(),
+                        reservation.confirmationCode(),
+                        reservation.guestName(),
+                        reservation.guestPhone(),
+                        reservation.guestEmail(),
+                        reservation.idType(),
+                        reservation.idLast4(),
+                        reservation.companyGstin(),
+                        reservation.loyaltyTier(),
+                        reservation.source(),
+                        reservation.roomTier(),
+                        reservation.roomNumber(),
+                        reservation.checkInDate(),
+                        reservation.checkOutDate(),
+                        reservation.nights(),
+                        reservation.nightlyRateInr(),
+
+                        "Checked-Out",
+                        reservation.idVerified(),
+                        reservation.cardOrUpiPreAuth(),
+                        request.isDisableDigitalKey()
+                                ? false
+                                : reservation.digitalKeyIssued(),
+                        request.isDisableDigitalKey()
+                                ? null
+                                : reservation.digitalKeyCode()
+                );
+
+        reservations.set(
+                reservationIndex,
+                updatedReservation);
+
+        if (request.isReleaseRoom()) {
+
+            for (int i = 0; i < rooms.size(); i++) {
+
+                Room room = rooms.get(i);
+
+                if (room.number()
+                        .equals(
+                                reservation.roomNumber())) {
+
+                    rooms.set(
+                            i,
+                            new Room(
+                                    room.number(),
+                                    room.floor(),
+                                    room.wing(),
+                                    room.tier(),
+                                    room.nightlyRateInr(),
+                                    room.gstRateOverridePct(),
+                                    room.maxGuests(),
+                                    room.sqm(),
+
+                                    "Available",
+
+                                    request.isMarkRoomDirty() || request.isCreateHousekeepingTask()
+                                            ? "Dirty"
+                                            : room.housekeeping(),
+
+                                    room.assignedAttendant(),
+
+                                    null,
+
+                                    room.image(),
+                                    room.amenities(),
+
+                                    Instant.now()
+                            )
+                    );
+
+                    break;
+                }
+            }
+            recordAudit("Room Updates", "Room Released", "Released room " + reservation.roomNumber(), reservation.roomNumber());
+        }
+
+        recordAudit("Booking Changes", "Guest Checked Out", "Checked out " + reservation.guestName(), reservationId);
+        persistState();
+        broadcastSnapshot("guest_checkout");
+
+        return CheckoutResponse.builder()
+                .success(true)
+                .reservationId(reservationId)
+                .roomNumber(reservation.roomNumber())
+                .guestName(reservation.guestName())
+                .checkedOutAt(checkedOutAt)
+                .message("Guest checked out successfully")
+                .build();
     }
 }
