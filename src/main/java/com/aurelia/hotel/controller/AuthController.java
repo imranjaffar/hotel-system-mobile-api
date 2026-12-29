@@ -1,60 +1,74 @@
 package com.aurelia.hotel.controller;
 
-
-
+import com.aurelia.hotel.dto.LoginRequest;
 import com.aurelia.hotel.persistence.User;
-import com.aurelia.hotel.persistence.UserRepository;
+import com.aurelia.hotel.repository.UserRepository;
 import com.aurelia.hotel.security.JwtUtil;
+
+import lombok.RequiredArgsConstructor;
+
+import org.springframework.http.HttpStatus;
+import org.springframework.http.ResponseEntity;
 import org.springframework.security.crypto.password.PasswordEncoder;
 import org.springframework.web.bind.annotation.*;
 
-import java.util.HashMap;
 import java.util.Map;
 
 @RestController
 @RequestMapping("/auth")
-@CrossOrigin("*")
+@RequiredArgsConstructor
 public class AuthController {
-
 
     private final UserRepository userRepository;
     private final PasswordEncoder passwordEncoder;
     private final JwtUtil jwtUtil;
 
-    public AuthController(
-            UserRepository userRepository,
-            PasswordEncoder passwordEncoder,
-            JwtUtil jwtUtil
-    ) {
-        this.userRepository = userRepository;
-        this.passwordEncoder = passwordEncoder;
-        this.jwtUtil = jwtUtil;
-    }
-    // 🔥 LOGIN
     @PostMapping("/login")
-    public Map<String, Object> login(@RequestBody User req) {
+    public ResponseEntity<Map<String, String>> login(
+            @RequestBody LoginRequest request) {
 
-        User user = userRepository.findByUsername(req.getUsername())
-                .orElse(null);
+        if (request == null
+                || request.username() == null
+                || request.username().isBlank()
+                || request.password() == null
+                || request.password().isBlank()) {
 
-        Map<String, Object> res = new HashMap<>();
-
-        if (user != null && user.isEnabled()
-                && passwordEncoder.matches(req.getPassword(), user.getPassword())) {
-
-            String token = jwtUtil.generateToken(
-                    user.getUsername(),
-                    user.getRole()
-            );
-
-            res.put("token", token);
-            res.put("role", user.getRole());
-            res.put("username", user.getUsername());
-
-        } else {
-            res.put("error", "Invalid credentials");
+            return ResponseEntity.badRequest()
+                    .body(Map.of(
+                            "error",
+                            "Username and password are required"
+                    ));
         }
 
-        return res;
+        User user = userRepository
+                .findByUsername(request.username())
+                .orElse(null);
+
+        if (user == null
+                || !user.isEnabled()
+                || !passwordEncoder.matches(
+                request.password(),
+                user.getPassword())) {
+
+            return ResponseEntity
+                    .status(HttpStatus.UNAUTHORIZED)
+                    .body(Map.of(
+                            "error",
+                            "Invalid credentials"
+                    ));
+        }
+
+
+
+        String token = jwtUtil.generateToken(
+                user.getUsername(),
+                user.getRole()
+        );
+
+        return ResponseEntity.ok(Map.of(
+                "token", token,
+                "role", user.getRole(),
+                "username", user.getUsername()
+        ));
     }
 }

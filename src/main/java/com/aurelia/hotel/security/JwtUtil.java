@@ -25,6 +25,19 @@ public class JwtUtil {
             @Value("${jwt.expiration}") long expiration
     ) {
 
+        if (secret == null
+                || secret.getBytes(StandardCharsets.UTF_8).length < 32) {
+            throw new IllegalArgumentException(
+                    "JWT secret must contain at least 32 bytes"
+            );
+        }
+
+        if (expiration <= 0) {
+            throw new IllegalArgumentException(
+                    "JWT expiration must be greater than zero"
+            );
+        }
+
         this.signingKey = Keys.hmacShaKeyFor(
                 secret.getBytes(StandardCharsets.UTF_8)
         );
@@ -43,7 +56,7 @@ public class JwtUtil {
         Date now = new Date();
 
         Date expiryDate = new Date(
-                now.getTime() + expiration
+                Math.addExact(now.getTime(), expiration)
         );
 
         return Jwts.builder()
@@ -116,16 +129,23 @@ public class JwtUtil {
     /**
      * Validate Token Against Username
      */
-    public boolean validate(
-            String token,
-            String username
-    ) {
+    public boolean validate(String token, String username) {
 
-        String tokenUsername =
-                extractUsername(token);
+        if (token == null || token.isBlank()
+                || username == null || username.isBlank()) {
+            return false;
+        }
 
-        return tokenUsername.equals(username)
-                && validate(token);
+        try {
+            Claims claims = extractAllClaims(token);
+
+            return username.equals(claims.getSubject())
+                    && claims.getExpiration() != null
+                    && claims.getExpiration().after(new Date());
+
+        } catch (JwtException | IllegalArgumentException ex) {
+            return false;
+        }
     }
 
     /**

@@ -2,11 +2,16 @@ package com.aurelia.hotel.controller;
 
 import com.aurelia.hotel.model.HotelModels.*;
 import com.aurelia.hotel.service.HotelOperationsService;
+import com.aurelia.hotel.service.RolePermissionService;
+import com.aurelia.hotel.utility.PaginationSupport;
 import org.springframework.http.MediaType;
+import org.springframework.security.access.AccessDeniedException;
 import org.springframework.security.access.prepost.PreAuthorize;
+import org.springframework.security.core.Authentication;
 import org.springframework.web.bind.annotation.*;
 import org.springframework.web.servlet.mvc.method.annotation.SseEmitter;
 
+import java.util.Locale;
 import java.util.Map;
 
 @RestController
@@ -16,15 +21,82 @@ public class HotelController {
 
     private final HotelOperationsService hotelService;
 
-    public HotelController(HotelOperationsService hotelService) {
+    private RolePermissionService rolePermissionService;
+
+    public HotelController(
+            HotelOperationsService hotelService,
+            RolePermissionService rolePermissionService) {
+
         this.hotelService = hotelService;
+        this.rolePermissionService = rolePermissionService;
+    }
+    @GetMapping("/state")
+    @PreAuthorize(
+            "@rolePermissionService.hasPermission(authentication, 'dashboard.view')"
+    )
+    public Object getState(
+            @RequestParam(required = false) String collection,
+            @RequestParam(defaultValue = "0") int page,
+            @RequestParam(defaultValue = "20") int size,
+            @RequestParam(defaultValue = "") String search,
+            @RequestParam(defaultValue = "") String status,
+            Authentication authentication) {
+
+        if (collection == null || collection.isBlank()) {
+            return hotelService.getSummary();
+        }
+
+        String requestedCollection =
+                collection.trim().toLowerCase(Locale.ROOT);
+
+        if (requestedCollection.equals("folioitems")
+                || requestedCollection.equals("folio-items")) {
+
+            if (!rolePermissionService.hasPermission(
+                    authentication,
+                    "billing.view")) {
+
+                throw new AccessDeniedException(
+                        "Billing permission required"
+                );
+            }
+        }
+
+        if (requestedCollection.equals("reservations")
+                && !rolePermissionService.hasPermission(
+                authentication,
+                "reservations.view")) {
+
+            throw new AccessDeniedException(
+                    "Reservation viewing permission required"
+            );
+        }
+        return switch (requestedCollection) {
+
+            case "rooms" ->
+                    hotelService.getPagedRecords(
+                            "rooms", Room.class,
+                            page, size, search, status
+                    );
+
+            case "reservations" ->
+                    hotelService.getPagedRecords(
+                            "reservations", Reservation.class,
+                            page, size, search, status
+                    );
+
+            case "folioitems", "folio-items" ->
+                    hotelService.getPagedRecords(
+                            "folioItems", FolioItem.class,
+                            page, size, search, ""
+                    );
+
+            default -> throw new IllegalArgumentException(
+                    "Unsupported collection: " + collection
+            );
+        };
     }
 
-    @GetMapping("/state")
-    @PreAuthorize("@rolePermissionService.hasPermission(authentication, 'dashboard.view')")
-    public PropertySnapshot getState() {
-        return hotelService.getSnapshot();
-    }
 
     @GetMapping(value = "/events", produces = MediaType.TEXT_EVENT_STREAM_VALUE)
     @PreAuthorize("@rolePermissionService.hasPermission(authentication, 'dashboard.view')")

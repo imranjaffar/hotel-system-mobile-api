@@ -3,12 +3,20 @@ package com.aurelia.hotel.persistence;
 import jakarta.persistence.Entity;
 import jakarta.persistence.GeneratedValue;
 import jakarta.persistence.Id;
+import jakarta.persistence.Index;
 import jakarta.persistence.Table;
 
 import java.time.LocalDateTime;
 
 @Entity
-@Table(name = "users")
+@Table(
+    name = "users",
+    indexes = {
+        @Index(name = "idx_users_username", columnList = "username", unique = true),
+        @Index(name = "idx_users_enabled", columnList = "enabled"),
+        @Index(name = "idx_users_role", columnList = "role")
+    }
+)
 public class User {
     @Id @GeneratedValue
     private Long id;

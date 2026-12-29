@@ -6,9 +6,16 @@ import com.aurelia.hotel.model.ChangePasswordRequest;
 import com.aurelia.hotel.persistence.User;
 import com.aurelia.hotel.security.JwtUtil;
 import com.aurelia.hotel.service.UserService;
+import com.aurelia.hotel.utility.PaginationSupport;
 import com.aurelia.hotel.dto.UserDto;
+import org.springframework.data.domain.PageRequest;
+import org.springframework.data.domain.Sort;
+import org.springframework.http.ResponseEntity;
 import org.springframework.security.access.prepost.PreAuthorize;
 import org.springframework.web.bind.annotation.*;
+import org.springframework.http.HttpStatus;
+import org.springframework.http.ResponseEntity;
+import org.springframework.security.core.Authentication;
 
 import java.util.List;
 import java.util.Map;
@@ -39,8 +46,20 @@ public class UserController {
     // 🔥 GET ALL USERS
     @GetMapping
     @PreAuthorize("@rolePermissionService.hasPermission(authentication, 'administration.manage')")
-    public List<UserDto> getAll() {
-        return service.getAllUsers();
+    public Object getAll(
+            @RequestParam(defaultValue = "0") int page,
+            @RequestParam(defaultValue = "20") int size,
+            @RequestParam(defaultValue = "") String search,
+            @RequestParam(defaultValue = "") String status
+    ) {
+        if (size > PaginationSupport.MAX_PAGE_SIZE) {
+            throw new IllegalArgumentException("size must not exceed " + PaginationSupport.MAX_PAGE_SIZE);
+        }
+        return service.getAllUsers(
+                search,
+                status,
+                PageRequest.of(page, size, Sort.by(Sort.Direction.DESC, "createdAt"))
+        );
     }
 
     // 🔥 ENABLE / DISABLE
@@ -76,11 +95,35 @@ public class UserController {
     }
 
     @PostMapping("/change-password")
-    public String changePassword(@RequestBody ChangePasswordRequest req,
-                                 @RequestHeader("Authorization") String token) {
-        String username = jwtUtil.extractUsername(token.substring(7));
+    public ResponseEntity<Map<String, String>> changePassword(
+            @RequestBody ChangePasswordRequest request,
+            Authentication authentication) {
 
-        return service.changePassword(username, req.oldPassword, req.newPassword);
+        if (authentication == null
+                || !authentication.isAuthenticated()) {
+
+            return ResponseEntity.status(
+                    HttpStatus.UNAUTHORIZED
+            ).body(Map.of(
+                    "error",
+                    "Authentication required"
+            ));
+        }
+
+        String result = service.changePassword(
+                authentication.getName(),
+                request.oldPassword,
+                request.newPassword
+        );
+
+        if (!"Password changed successfully".equals(result)) {
+            return ResponseEntity.badRequest()
+                    .body(Map.of("error", result));
+        }
+
+        return ResponseEntity.ok(Map.of(
+                "message", result
+        ));
     }
 
 
