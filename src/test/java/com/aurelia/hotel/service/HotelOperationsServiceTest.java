@@ -5,6 +5,11 @@ import com.aurelia.hotel.model.HotelModels.GuestCrmRecord;
 import com.aurelia.hotel.model.HotelModels.MaintenanceTicket;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.boot.data.jpa.test.autoconfigure.DataJpaTest;
+import org.springframework.boot.test.context.TestConfiguration;
+import org.springframework.context.annotation.Bean;
+import org.springframework.context.annotation.Import;
 import tools.jackson.databind.ObjectMapper;
 
 import java.util.HashMap;
@@ -15,13 +20,20 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 
+@DataJpaTest(properties = "spring.jpa.hibernate.ddl-auto=create-drop")
+@Import({
+    HotelTypedPersistenceService.class,
+    RoomOperationsService.class,
+    HotelOperationsService.class,
+    HotelOperationsServiceTest.MapperConfiguration.class
+})
 class HotelOperationsServiceTest {
 
+    @Autowired
     private HotelOperationsService service;
 
     @BeforeEach
     void setUp() {
-        service = new HotelOperationsService();
         service.initializePersistence();
         service.createRoom(Map.of(
             "number", "101",
@@ -201,5 +213,10 @@ class HotelOperationsServiceTest {
         body.put("roomTier", "Standard");
         if (roomNumber != null) body.put("roomNumber", roomNumber);
         return service.createReservation(body);
+    }
+
+    @TestConfiguration
+    static class MapperConfiguration {
+        @Bean ObjectMapper objectMapper() { return new ObjectMapper(); }
     }
 }

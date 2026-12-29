@@ -17,6 +17,14 @@ public class AuditLogEntity {
     @GeneratedValue(strategy = GenerationType.IDENTITY)
     private Long id;
 
+    @Column(
+            name = "audit_key",
+            nullable = false,
+            unique = true,
+            updatable = false
+    )
+    private String auditKey;
+
     private Instant timestamp;
     private String actor;
     private String category;
@@ -44,10 +52,13 @@ public class AuditLogEntity {
     }
 
     public Long getId() { return id; }
+    public String getAuditKey() { return auditKey; }
     public Instant getTimestamp() { return timestamp; }
     public String getActor() { return actor; }
     public String getCategory() { return category; }
     public String getAction() { return action; }
     public String getSummary() { return summary; }
     public String getEntityId() { return entityId; }
+
+    public void setAuditKey(String auditKey) { this.auditKey = auditKey; }
 }

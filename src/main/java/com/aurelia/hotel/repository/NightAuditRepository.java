@@ -11,6 +11,8 @@ import org.springframework.data.repository.query.Param;
 public interface NightAuditRepository
         extends JpaRepository<NightAuditEntity, Long> {
 
+    boolean existsByAuditKey(String auditKey);
+
     @Query("""
         SELECT n
         FROM NightAuditEntity n
@@ -20,7 +22,7 @@ public interface NightAuditRepository
                 CONCAT(
                     COALESCE(n.runBy, ''),
                     ' ',
-                    COALESCE(n.businessDate, '')
+                    COALESCE(CAST(n.businessDate AS string), '')
                 )
             ) LIKE LOWER(CONCAT('%', :search, '%'))
         )

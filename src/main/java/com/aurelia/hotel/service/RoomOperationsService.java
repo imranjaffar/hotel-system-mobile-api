@@ -91,7 +91,7 @@ public class RoomOperationsService {
     private int inferFloor(String roomNumber) {
         String digits = roomNumber.replaceAll("[^0-9]", "");
         if (digits.length() >= 3) {
-            return Integer.parseInt(digits.substring(0, 1));
+            return Integer.parseInt(digits.substring(0, digits.length() - 2));
         }
         return 1;
     }
@@ -136,14 +136,25 @@ public class RoomOperationsService {
                     );
                 }
 
-                BigDecimal nextRate = body.get("nightlyRate") instanceof Number n
-                        ? BigDecimal.valueOf(Math.round(n.doubleValue()))
-                        : room.nightlyRateInr();
+                BigDecimal nextRate = room.nightlyRateInr();
+                if (body.get("nightlyRate") instanceof Number n) {
+                    if (n.doubleValue() < 0) {
+                        throw new IllegalArgumentException("nightlyRate must be nonnegative");
+                    }
+                    nextRate = BigDecimal.valueOf(Math.round(n.doubleValue()));
+                }
 
                 Integer nextGstOverride = room.gstRateOverridePct();
                 if (body.containsKey("gstRateOverride")) {
                     Object raw = body.get("gstRateOverride");
-                    nextGstOverride = (raw instanceof Number gn) ? gn.intValue() : null;
+                    if (raw instanceof Number gn) {
+                        if (gn.intValue() < 0) {
+                            throw new IllegalArgumentException("gstRateOverride must be nonnegative");
+                        }
+                        nextGstOverride = gn.intValue();
+                    } else {
+                        nextGstOverride = null;
+                    }
                 }
 
                 String nextTier = body.get("tier") instanceof String t && !t.isBlank() ? t.trim() : room.tier();
@@ -175,21 +186,21 @@ public class RoomOperationsService {
                 state.persistence().saveRoom(updated);
             // Persist dynamically registered catalog options.
             state.persistCatalog();
-                boolean rateChanged = !room.nightlyRateInr().equals(nextRate)
+                boolean rateChanged = !java.util.Objects.equals(room.nightlyRateInr(), nextRate)
                         || !java.util.Objects.equals(room.gstRateOverridePct(), nextGstOverride);
                 if (rateChanged) {
                     state.recordAudit("Rate Changes", "Room Rate Updated", "Updated rate for room " + roomNumber, roomNumber);
                 }
-                boolean roomDetailsChanged = !room.housekeeping().equals(nextHk)
-                        || !room.status().equals(nextStatus)
-                        || !room.tier().equals(nextTier)
-                        || !room.wing().equals(nextWing)
+                boolean roomDetailsChanged = !java.util.Objects.equals(room.housekeeping(), nextHk)
+                        || !java.util.Objects.equals(room.status(), nextStatus)
+                        || !java.util.Objects.equals(room.tier(), nextTier)
+                        || !java.util.Objects.equals(room.wing(), nextWing)
                         || room.floor() != nextFloor
                         || room.maxGuests() != nextMaxGuests
                         || room.sqm() != nextSqm
-                        || !room.assignedAttendant().equals(nextAttendant)
+                        || !java.util.Objects.equals(room.assignedAttendant(), nextAttendant)
                         || !java.util.Objects.equals(room.image(), nextImage)
-                        || !room.amenities().equals(nextAmenities);
+                        || !java.util.Objects.equals(room.amenities(), nextAmenities);
                 if (roomDetailsChanged) {
                     state.recordAudit("Room Updates", "Room Updated", "Updated room " + roomNumber, roomNumber);
                 }
@@ -204,14 +215,20 @@ public class RoomOperationsService {
             if (tier.isBlank()) {
                 throw new IllegalArgumentException("Room tier/category is required");
             }
-            Number rateNum = (Number) body.get("nightlyRate");
-            if (rateNum == null || rateNum.doubleValue() < 0) {
+            Object rawRate = body.get("nightlyRate");
+            if (!(rawRate instanceof Number rateNum) || rateNum.doubleValue() < 0) {
                 throw new IllegalArgumentException("Valid nightlyRate is required");
             }
             BigDecimal nextRate = BigDecimal.valueOf(Math.round(rateNum.doubleValue()));
             boolean hasOverrideKey = body.containsKey("gstRateOverride");
             Object rawOverride = body.get("gstRateOverride");
-            Integer overridePct = (rawOverride instanceof Number n) ? n.intValue() : null;
+            Integer overridePct = null;
+            if (rawOverride instanceof Number n) {
+                if (n.intValue() < 0) {
+                    throw new IllegalArgumentException("gstRateOverride must be nonnegative");
+                }
+                overridePct = n.intValue();
+            }
 
             int updatedCount = state.persistence().updateRoomTierRate(
                     tier, nextRate, hasOverrideKey, overridePct);

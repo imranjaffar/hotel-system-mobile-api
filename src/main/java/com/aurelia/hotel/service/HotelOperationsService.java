@@ -15,13 +15,17 @@ import org.springframework.web.servlet.mvc.method.annotation.SseEmitter;
 import java.io.IOException;
 import java.math.BigDecimal;
 import java.math.RoundingMode;
+import java.security.SecureRandom;
 import java.time.Instant;
 import java.time.LocalDate;
+import java.time.temporal.ChronoUnit;
 import java.util.*;
 
 @Service
 @Transactional
 public class HotelOperationsService {
+
+    private static final SecureRandom KEY_RANDOM = new SecureRandom();
 
     private static final List<PermissionDefinition> PERMISSION_CATALOG = List.of(
         new PermissionDefinition("dashboard.view", "Dashboard", "View property overview and room state."),
@@ -156,6 +160,9 @@ public class HotelOperationsService {
     private String normalizeRole(String roleName) {
         if (roleName == null) return "";
         String normalized = roleName.trim().toUpperCase(Locale.ROOT);
+        if (normalized.startsWith("ROLE_")) {
+            normalized = normalized.substring(5);
+        }
         return normalized.equals("STAFF") ? "MANAGER" : normalized;
     }
 
@@ -199,6 +206,7 @@ public class HotelOperationsService {
             roleDefinitions.addAll(persistence.readRoles());
             if (roleDefinitions.isEmpty()) {
                 roleDefinitions.addAll(defaultRoleDefinitions());
+                persistRoles();
             }
             auditBaseline = persistence.readAuditBaseline();
         }
@@ -416,9 +424,10 @@ public class HotelOperationsService {
         emitters.add(emitter);
         emitter.onCompletion(() -> emitters.remove(emitter));
         emitter.onTimeout(() -> emitters.remove(emitter));
+        emitter.onError(ex -> emitters.remove(emitter));
         try {
             emitter.send(SseEmitter.event().name("connected").data(getSummary()));
-        } catch (IOException ignored) {
+        } catch (IOException | IllegalStateException ignored) {
             emitters.remove(emitter);
         }
         return emitter;
@@ -429,7 +438,7 @@ public class HotelOperationsService {
         for (SseEmitter emitter : emitters) {
             try {
                 emitter.send(SseEmitter.event().name("state_update").data(Map.of("reason", reason, "summary", summary)));
-            } catch (IOException e) {
+            } catch (IOException | IllegalStateException e) {
                 emitters.remove(emitter);
             }
         }
@@ -686,9 +695,19 @@ public class HotelOperationsService {
 
         int nights = body.get("nights") instanceof Number n && n.intValue() > 0 ? n.intValue() : 1;
         String checkInDate = body.get("checkInDate") instanceof String d && !d.isBlank() ? d.trim() : LocalDate.now().toString();
-        String checkOutDate = body.get("checkOutDate") instanceof String d && !d.isBlank()
-            ? d.trim()
-            : LocalDate.parse(checkInDate).plusDays(nights).toString();
+        LocalDate parsedCheckIn = LocalDate.parse(checkInDate);
+        String checkOutDate;
+        if (body.get("checkOutDate") instanceof String d && !d.isBlank()) {
+            checkOutDate = d.trim();
+            LocalDate parsedCheckOut = LocalDate.parse(checkOutDate);
+            long between = ChronoUnit.DAYS.between(parsedCheckIn, parsedCheckOut);
+            if (between <= 0) {
+                throw new IllegalArgumentException("checkOutDate must be after checkInDate");
+            }
+            nights = Math.toIntExact(between);
+        } else {
+            checkOutDate = parsedCheckIn.plusDays(nights).toString();
+        }
 
         RoomTierDefinition tierDef = findTierDef(roomTier);
         BigDecimal nightlyRate;
@@ -718,20 +737,19 @@ public class HotelOperationsService {
                     "Room " + roomToReserve.number() + " does not match the requested room type"
                 );
             }
-        }
-        boolean hasConflict =
-                persistence.hasOverlappingReservation(
-                        requestedRoom,
-                        checkInDate,
-                        checkOutDate,
-                        ""
+            boolean hasConflict =
+                    persistence.hasOverlappingReservation(
+                            requestedRoom,
+                            checkInDate,
+                            checkOutDate,
+                            ""
+                    );
+            if (hasConflict) {
+                throw new IllegalStateException(
+                        "Room " + requestedRoom
+                                + " is already booked for the selected dates"
                 );
-
-        if (hasConflict) {
-            throw new IllegalStateException(
-                    "Room " + requestedRoom
-                            + " is already booked for the selected dates"
-            );
+            }
         }
 
         String code = UUID.randomUUID().toString().substring(0, 8).toUpperCase(Locale.ROOT);
@@ -812,12 +830,13 @@ public class HotelOperationsService {
                     || (res.id().equals(r.currentReservationId())
                         && ("Available".equalsIgnoreCase(r.status())
                             || "Reserved".equalsIgnoreCase(r.status()))))
-                && ("Inspected".equalsIgnoreCase(r.housekeeping()) || "Clean".equalsIgnoreCase(r.housekeeping())))
+                && ("Inspected".equalsIgnoreCase(r.housekeeping()) || "Clean".equalsIgnoreCase(r.housekeeping()))
+                && !persistence.hasOverlappingReservation(r.number(), res.checkInDate(), res.checkOutDate(), res.id()))
             .sorted(Comparator.comparing((Room r) -> !"Inspected".equalsIgnoreCase(r.housekeeping())).thenComparing(Room::floor, Comparator.reverseOrder()))
             .findFirst()
             .orElseThrow(() -> new IllegalStateException("No clean " + (anyTier ? "any-tier" : res.roomTier()) + " room available"));
 
-        String keyCode = "DK-" + matched.number() + "-" + (1000 + new Random().nextInt(9000));
+        String keyCode = "DK-" + matched.number() + "-" + (1000 + KEY_RANDOM.nextInt(9000));
         BigDecimal effectiveRate = (res.nightlyRateInr() != null && res.nightlyRateInr().compareTo(BigDecimal.ZERO) > 0 && !anyTier)
             ? res.nightlyRateInr()
             : matched.nightlyRateInr();
@@ -850,20 +869,20 @@ public class HotelOperationsService {
             .anyMatch(f -> f.reservationId().equals(res.id()) && "Room Charge".equalsIgnoreCase(f.category()));
         if (alreadyHasRoomCharge) return;
 
-        BigDecimal roomTotal = res.nightlyRateInr().multiply(BigDecimal.valueOf(res.nights()));
+        BigDecimal roomTotal = res.nightlyRateInr().multiply(BigDecimal.valueOf(res.nights())).setScale(2, RoundingMode.HALF_UP);
         BigDecimal gstRate = HotelModels.calculateRoomGstRate(res.nightlyRateInr(), gstConfig, room.gstRateOverridePct());
         BigDecimal gstAmount = HotelModels.computeGstAmount(roomTotal, gstRate);
         int gstPct = gstRate.multiply(BigDecimal.valueOf(100)).setScale(0, RoundingMode.HALF_UP).intValue();
         Instant now = Instant.now();
 
         persistence.saveFolioItem(new FolioItem(
-            "fi-" + System.nanoTime() + "-rm", res.id(), "Room Charge",
+            "fi-" + UUID.randomUUID() + "-rm", res.id(), "Room Charge",
             res.roomTier() + " Room " + room.number() + " (" + res.nights() + " Nights)",
             "996311", res.nights(), res.nightlyRateInr(), roomTotal, null, now
         ));
         if (gstAmount.compareTo(BigDecimal.ZERO) > 0) {
             persistence.saveFolioItem(new FolioItem(
-                "fi-" + System.nanoTime() + "-gst", res.id(), "CGST / SGST",
+                "fi-" + UUID.randomUUID() + "-gst", res.id(), "CGST / SGST",
                 "Room GST " + gstPct + "% (" + (gstPct / 2.0) + "% CGST + " + (gstPct / 2.0) + "% SGST)",
                 "996311", 1, gstAmount, gstAmount, null, now
             ));
@@ -1195,6 +1214,17 @@ public class HotelOperationsService {
                     "Destination room must be clean or inspected");
         }
 
+        if (persistence.hasOverlappingReservation(
+                destinationRoomNumber,
+                reservation.checkInDate(),
+                reservation.checkOutDate(),
+                reservationId)) {
+
+            throw new IllegalStateException(
+                    "Destination room " + destinationRoomNumber
+                            + " has an overlapping reservation");
+        }
+
         Instant now = Instant.now();
 
         // 11. Release the original room
@@ -1351,7 +1381,7 @@ public class HotelOperationsService {
         BigDecimal totalAmount = signedUnit.multiply(BigDecimal.valueOf(quantity)).setScale(2, RoundingMode.HALF_UP);
 
         FolioItem created = new FolioItem(
-            "fi-" + System.nanoTime(),
+            "fi-" + UUID.randomUUID(),
             reservationId,
             category,
             description,
@@ -1412,7 +1442,7 @@ public class HotelOperationsService {
         addIfAbsent(catalog.paymentMethods(), chosenMethod);
 
         FolioItem payment = new FolioItem(
-            "fi-" + System.nanoTime() + "-pay", reservationId, "Payment",
+            "fi-" + UUID.randomUUID() + "-pay", reservationId, "Payment",
             "Full Balance Settlement", null, 1, balance.negate(), balance.negate(),
             chosenMethod, Instant.now()
         );
@@ -1868,8 +1898,7 @@ broadcastSnapshotAfterCommit("folio_settled_" + reservationId);
                 changes.add("GST override changed");
             }
 
-            if (previous.nightlyRateInr().compareTo(
-                    current.nightlyRateInr()) != 0) {
+            if (!sameAmount(previous.nightlyRateInr(), current.nightlyRateInr())) {
 
                 changes.add(
                         "Rate: " + previous.nightlyRateInr()
@@ -2327,6 +2356,11 @@ broadcastSnapshotAfterCommit("folio_settled_" + reservationId);
         boolean disableDigitalKey =
                 request.isDisableDigitalKey();
 
+        String checkoutPaymentMethod =
+                (request.getPaymentMethod() != null && !request.getPaymentMethod().isBlank())
+                        ? request.getPaymentMethod().trim()
+                        : reservation.checkoutPaymentMethod();
+
         // 8. Build updated reservation while preserving
         //    all original guest and booking information.
         Reservation updatedReservation = new Reservation(
@@ -2357,7 +2391,7 @@ broadcastSnapshotAfterCommit("folio_settled_" + reservationId);
                         : reservation.digitalKeyCode(),
                 true,
                 checkoutTime,
-                reservation.checkoutPaymentMethod(),
+                checkoutPaymentMethod,
                 disableDigitalKey
                         ? true
                         : reservation.digitalKeyDisabled()

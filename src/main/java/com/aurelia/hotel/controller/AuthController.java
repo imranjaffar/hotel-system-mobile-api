@@ -12,6 +12,7 @@ import org.springframework.http.ResponseEntity;
 import org.springframework.security.crypto.password.PasswordEncoder;
 import org.springframework.web.bind.annotation.*;
 
+import java.time.LocalDateTime;
 import java.util.Map;
 
 @RestController
@@ -41,7 +42,7 @@ public class AuthController {
         }
 
         User user = userRepository
-                .findByUsername(request.username())
+                .findByUsername(request.username().trim())
                 .orElse(null);
 
         if (user == null
@@ -58,7 +59,8 @@ public class AuthController {
                     ));
         }
 
-
+        user.setLastLogin(LocalDateTime.now());
+        userRepository.save(user);
 
         String token = jwtUtil.generateToken(
                 user.getUsername(),

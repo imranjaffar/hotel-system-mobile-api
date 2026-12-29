@@ -59,12 +59,12 @@ class HotelTypedPersistenceServiceTest {
         persistence.migrateLegacySnapshotOnce();
         persistence.migrateLegacySnapshotOnce();
 
-        assertEquals(oldPayload, legacyRepository.findById("default").orElseThrow().getPayload());
-        assertTrue(migrationRepository.existsById("hotel-state-to-typed-v1"));
+        assertEquals(oldPayload, legacyRepository.findByLegacyKey("default").orElseThrow().getPayload());
+        assertTrue(migrationRepository.existsByMigrationId("hotel-state-to-typed-v1"));
         assertEquals(1, roomRepository.count());
         assertEquals(java.util.List.of("Balcony", "Sea view"),
-                roomRepository.findById("101").orElseThrow().getAmenities());
-        var imported = reservationRepository.findById("res-1").orElseThrow();
+                roomRepository.findByNumber("101").orElseThrow().getAmenities());
+        var imported = reservationRepository.findByReservationKey("res-1").orElseThrow();
         assertTrue(imported.isCheckedOut());
         assertEquals("Card", imported.getCheckoutPaymentMethod());
         assertTrue(imported.getDigitalKeyDisabled());

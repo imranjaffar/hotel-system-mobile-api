@@ -116,11 +116,10 @@ public class UserService {
     }
 
     public User updateRole(Long id, String role) {
-        if (!hotelOperationsService.isKnownRole(role)) {
-            throw new IllegalArgumentException("Role is not recognized");
-        }
-        User user = repo.findById(id).orElseThrow(() -> new java.util.NoSuchElementException("User not found"));
-        user.setRole(role.trim().toUpperCase(java.util.Locale.ROOT));
+        String normalizedRole = normalizeRole(role);
+        validateRole(normalizedRole);
+        User user = findUserById(id);
+        user.setRole(normalizedRole);
         return repo.save(user);
     }
 

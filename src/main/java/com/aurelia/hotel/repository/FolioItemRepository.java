@@ -20,6 +20,8 @@ public interface FolioItemRepository
             String reservationId
     );
 
+    boolean existsByFolioKey(String folioKey);
+
     long countByReservationId(String reservationId);
 
     @Query("""

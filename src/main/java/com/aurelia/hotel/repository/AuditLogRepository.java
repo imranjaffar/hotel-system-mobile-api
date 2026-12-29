@@ -11,6 +11,8 @@ import org.springframework.data.repository.query.Param;
 public interface AuditLogRepository
         extends JpaRepository<AuditLogEntity, Long> {
 
+    boolean existsByAuditKey(String auditKey);
+
     @Query("""
         SELECT a
         FROM AuditLogEntity a

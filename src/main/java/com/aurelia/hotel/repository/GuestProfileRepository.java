@@ -14,6 +14,10 @@ import java.util.Optional;
 public interface GuestProfileRepository
         extends JpaRepository<GuestProfileEntity, Long> {
 
+    Optional<GuestProfileEntity> findByGuestKey(
+            String guestKey
+    );
+
     Optional<GuestProfileEntity> findByIdentityKey(
             String identityKey
     );

@@ -23,6 +23,14 @@ public class GuestProfileEntity {
     private Long id;
 
     @Column(
+            name = "guest_key",
+            nullable = false,
+            unique = true,
+            updatable = false
+    )
+    private String guestKey;
+
+    @Column(
             name = "identity_key",
             nullable = false,
             unique = true
@@ -114,5 +122,43 @@ public class GuestProfileEntity {
 
     public Instant getUpdatedAt() {
         return updatedAt;
+    }
+
+    public String getGuestKey() {
+        return guestKey;
+    }
+
+    public void setGuestKey(String guestKey) {
+        this.guestKey = guestKey;
+    }
+
+    public void setGuestName(String guestName) {
+        this.guestName = guestName;
+    }
+
+    public void setGuestPhone(String guestPhone) {
+        this.guestPhone = guestPhone;
+    }
+
+    public void setGuestEmail(String guestEmail) {
+        this.guestEmail = guestEmail;
+    }
+
+    public void setLoyaltyTier(String loyaltyTier) {
+        this.loyaltyTier = loyaltyTier;
+    }
+
+    public void setPreferences(List<String> preferences) {
+        this.preferences = preferences == null
+                ? new ArrayList<>()
+                : new ArrayList<>(preferences);
+    }
+
+    public void setNotes(String notes) {
+        this.notes = notes;
+    }
+
+    public void setUpdatedAt(Instant updatedAt) {
+        this.updatedAt = updatedAt;
     }
 }

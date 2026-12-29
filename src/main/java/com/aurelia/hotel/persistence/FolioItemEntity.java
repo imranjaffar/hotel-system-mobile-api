@@ -21,6 +21,14 @@ public class FolioItemEntity {
     @GeneratedValue(strategy = GenerationType.IDENTITY)
     private Long id;
 
+    @Column(
+            name = "folio_key",
+            nullable = false,
+            unique = true,
+            updatable = false
+    )
+    private String folioKey;
+
     private String reservationId;
 
     private String category;
@@ -99,5 +107,13 @@ public class FolioItemEntity {
 
     public Instant getCreatedAt() {
         return createdAt;
+    }
+
+    public String getFolioKey() {
+        return folioKey;
+    }
+
+    public void setFolioKey(String folioKey) {
+        this.folioKey = folioKey;
     }
 }
