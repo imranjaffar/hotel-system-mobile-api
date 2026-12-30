@@ -60,15 +60,7 @@ public class HotelOperationsService {
     );
 
     private final HotelTypedPersistenceService persistence;
-    String propertyName = "";
-    String propertyGstin = "";
-    String propertyAddress = "";
-    GstConfig gstConfig;
-    PropertyCatalog catalog = emptyCatalog();
-
-    private final List<RoleDefinition> roleDefinitions = new ArrayList<>();
     private final List<SseEmitter> emitters = new java.util.concurrent.CopyOnWriteArrayList<>();
-    private AuditBaseline auditBaseline;
     private final RoomOperationsService roomOperationsService;
 
     @Autowired
@@ -76,8 +68,6 @@ public class HotelOperationsService {
         this.persistence = persistence;
         this.roomOperationsService = roomOperationsService;
     }
-
-
 
     private static PropertyCatalog emptyCatalog() {
         return new PropertyCatalog(
@@ -92,23 +82,24 @@ public class HotelOperationsService {
         return PERMISSION_CATALOG;
     }
 
-    public synchronized List<RoleDefinition> getRoleDefinitions() {
-        if (roleDefinitions.isEmpty()) {
-            roleDefinitions.addAll(defaultRoleDefinitions());
-            persistRoles();
+    public List<RoleDefinition> getRoleDefinitions() {
+        List<RoleDefinition> roles = persistence.readRoles();
+        if (roles.isEmpty()) {
+            roles = defaultRoleDefinitions();
+            persistence.saveRoles(roles);
         }
-        return roleDefinitions.stream()
+        return roles.stream()
             .map(role -> new RoleDefinition(role.name(), List.copyOf(role.permissions())))
             .toList();
     }
 
-    public synchronized RoleDefinition updateRolePermissions(String name, List<String> permissions) {
+    public RoleDefinition updateRolePermissions(String name, List<String> permissions) {
         String roleName = normalizeRole(name);
         if (roleName.equals("ADMIN")) {
             throw new IllegalArgumentException("The Admin role always retains full access");
         }
-        getRoleDefinitions();
-        if (roleDefinitions.stream().noneMatch(role -> normalizeRole(role.name()).equals(roleName))) {
+        List<RoleDefinition> roles = new ArrayList<>(getRoleDefinitions());
+        if (roles.stream().noneMatch(role -> normalizeRole(role.name()).equals(roleName))) {
             throw new NoSuchElementException("Role not found: " + name);
         }
         Set<String> validKeys = PERMISSION_CATALOG.stream()
@@ -118,13 +109,13 @@ public class HotelOperationsService {
         if (!validKeys.containsAll(requested)) {
             throw new IllegalArgumentException("One or more permission keys are invalid");
         }
-        for (int i = 0; i < roleDefinitions.size(); i++) {
-            RoleDefinition role = roleDefinitions.get(i);
+        for (int i = 0; i < roles.size(); i++) {
+            RoleDefinition role = roles.get(i);
             if (normalizeRole(role.name()).equals(roleName)) {
                 RoleDefinition updated = new RoleDefinition(roleName, List.copyOf(requested));
-                roleDefinitions.set(i, updated);
+                roles.set(i, updated);
                 recordAudit("Administration", "Permissions Updated", "Updated permissions for " + roleName, roleName);
-                persistRoles();
+                persistence.saveRoles(roles);
                 return updated;
             }
         }
@@ -193,31 +184,45 @@ public class HotelOperationsService {
     }
 
     @PostConstruct
-    public synchronized void initializePersistence() {
+    public void initializePersistence() {
         if (persistence != null) {
             persistence.migrateLegacySnapshotOnce();
-            var settings = persistence.readSettings();
-            propertyName = settings == null || settings.getPropertyName() == null ? "" : settings.getPropertyName();
-            propertyGstin = settings == null || settings.getPropertyGstin() == null ? "" : settings.getPropertyGstin();
-            propertyAddress = settings == null || settings.getPropertyAddress() == null ? "" : settings.getPropertyAddress();
-            gstConfig = persistence.readGstConfig();
-            catalog = persistence.readPropertyCatalog();
-            roleDefinitions.clear();
-            roleDefinitions.addAll(persistence.readRoles());
-            if (roleDefinitions.isEmpty()) {
-                roleDefinitions.addAll(defaultRoleDefinitions());
-                persistRoles();
+            if (persistence.readRoles().isEmpty()) {
+                persistence.saveRoles(defaultRoleDefinitions());
             }
-            auditBaseline = persistence.readAuditBaseline();
         }
     }
 
     private AuditBaseline getAuditBaseline() {
-        return auditBaseline;
+        return persistence.readAuditBaseline();
     }
 
     private void setAuditBaseline(AuditBaseline baseline) {
-        auditBaseline = baseline;
+        persistence.saveAuditBaseline(baseline);
+    }
+
+    PropertyCatalog readCatalog() {
+        PropertyCatalog loaded = persistence.readPropertyCatalog();
+        return loaded != null ? loaded : emptyCatalog();
+    }
+
+    GstConfig readGstConfig() {
+        return persistence.readGstConfig();
+    }
+
+    String readPropertyName() {
+        var settings = persistence.readSettings();
+        return settings == null || settings.getPropertyName() == null ? "" : settings.getPropertyName();
+    }
+
+    String readPropertyGstin() {
+        var settings = persistence.readSettings();
+        return settings == null || settings.getPropertyGstin() == null ? "" : settings.getPropertyGstin();
+    }
+
+    String readPropertyAddress() {
+        var settings = persistence.readSettings();
+        return settings == null || settings.getPropertyAddress() == null ? "" : settings.getPropertyAddress();
     }
 
     void recordAudit(String category, String action, String summary, String entityId) {
@@ -237,23 +242,8 @@ public class HotelOperationsService {
         return persistence;
     }
 
-    private void persistPropertySettings() {
-
-        persistence.savePropertySettings(
-                propertyName,
-                propertyGstin,
-                propertyAddress,
-                gstConfig
-        );
-    }
-
-    void persistCatalog() {
+    void persistCatalog(PropertyCatalog catalog) {
         persistence.savePropertyCatalog(catalog);
-    }
-
-    private void persistRoles() {
-
-        persistence.saveRoles(roleDefinitions);
     }
 
     private void addIfAbsent(List<String> list, String value) {
@@ -266,6 +256,7 @@ public class HotelOperationsService {
     }
 
     void registerDynamicRoomOptions(
+        PropertyCatalog catalog,
         String tier,
         String wing,
         String status,
@@ -299,7 +290,7 @@ public class HotelOperationsService {
         addIfAbsent(catalog.attendants(), attendant);
     }
 
-    RoomTierDefinition findTierDef(String tierName) {
+    RoomTierDefinition findTierDef(PropertyCatalog catalog, String tierName) {
         if (tierName == null || tierName.isBlank()) return null;
         return catalog.roomTiers().stream()
             .filter(t -> t.name().equalsIgnoreCase(tierName.trim()))
@@ -308,23 +299,21 @@ public class HotelOperationsService {
     }
 
     private AuditBaseline buildBaselineSnapshot(String label) {
-
+        var settings = persistence.readSettings();
+        String name = settings == null || settings.getPropertyName() == null ? "" : settings.getPropertyName();
+        String gstin = settings == null || settings.getPropertyGstin() == null ? "" : settings.getPropertyGstin();
         return new AuditBaseline(
                 Instant.now(),
                 label,
-                propertyName,
-                propertyGstin,
-                gstConfig,
-                copyCatalog(catalog),
-
+                name,
+                gstin,
+                readGstConfig(),
+                copyCatalog(readCatalog()),
                 persistence.findAllRooms(),
-
                 persistence.findAllReservations(),
-
                 persistence.findAllFolioItems()
         );
     }
-
 
     private PropertyCatalog copyCatalog(PropertyCatalog source) {
         return new PropertyCatalog(
@@ -345,36 +334,38 @@ public class HotelOperationsService {
     }
 
     @Transactional(readOnly = true)
-    public synchronized PropertySnapshot getSnapshot() {
-
+    public PropertySnapshot getSnapshot() {
+        var settings = persistence.readSettings();
+        String name = settings == null || settings.getPropertyName() == null ? "" : settings.getPropertyName();
+        String gstin = settings == null || settings.getPropertyGstin() == null ? "" : settings.getPropertyGstin();
+        String address = settings == null || settings.getPropertyAddress() == null ? "" : settings.getPropertyAddress();
         return new PropertySnapshot(
-                propertyName,
-                propertyGstin,
-                propertyAddress,
-                gstConfig,
-                copyCatalog(catalog),
+                name,
+                gstin,
+                address,
+                readGstConfig(),
+                copyCatalog(readCatalog()),
                 "INR",
-
                 persistence.findAllRooms(),
-
                 persistence.findAllReservations(),
-
                 persistence.findAllFolioItems(),
-
                 persistence.readAuditBaseline(),
-
                 Instant.now()
         );
     }
-    @Transactional(readOnly = true)
-    public synchronized PropertySummary getSummary() {
 
+    @Transactional(readOnly = true)
+    public PropertySummary getSummary() {
+        var settings = persistence.readSettings();
+        String name = settings == null || settings.getPropertyName() == null ? "" : settings.getPropertyName();
+        String gstin = settings == null || settings.getPropertyGstin() == null ? "" : settings.getPropertyGstin();
+        String address = settings == null || settings.getPropertyAddress() == null ? "" : settings.getPropertyAddress();
         return new PropertySummary(
-                propertyName,
-                propertyGstin,
-                propertyAddress,
-                gstConfig,
-                catalog,
+                name,
+                gstin,
+                address,
+                readGstConfig(),
+                readCatalog(),
                 "INR",
                 persistence.countRooms(),
                 persistence.countReservations(),
@@ -460,9 +451,14 @@ public class HotelOperationsService {
         return roomOperationsService.bulkUpdateTierRate(this, body);
     }
 
-    public synchronized Map<String, Object> updatePropertySettings(Map<String, Object> body) {
-        GstConfig previousGstConfig = gstConfig;
-        if (gstConfig == null && body.get("gstConfig") instanceof Map<?, ?> cfg) {
+    public Map<String, Object> updatePropertySettings(Map<String, Object> body) {
+        var currentSettings = persistence.readSettings();
+        String nextPropertyName = currentSettings == null || currentSettings.getPropertyName() == null ? "" : currentSettings.getPropertyName();
+        String nextPropertyGstin = currentSettings == null || currentSettings.getPropertyGstin() == null ? "" : currentSettings.getPropertyGstin();
+        String nextPropertyAddress = currentSettings == null || currentSettings.getPropertyAddress() == null ? "" : currentSettings.getPropertyAddress();
+        GstConfig previousGstConfig = readGstConfig();
+        GstConfig nextGstConfig = previousGstConfig;
+        if (nextGstConfig == null && body.get("gstConfig") instanceof Map<?, ?> cfg) {
             for (String key : List.of(
                 "lowSlabMax", "midSlabMax", "midSlabRate", "highSlabRate", "diningGstRate", "spaGstRate"
             )) {
@@ -472,44 +468,45 @@ public class HotelOperationsService {
             }
         }
         if (body.get("propertyName") instanceof String name && !name.isBlank()) {
-            this.propertyName = name.trim();
+            nextPropertyName = name.trim();
         }
         if (body.get("propertyGstin") instanceof String gstin && !gstin.isBlank()) {
-            this.propertyGstin = gstin.trim().toUpperCase();
+            nextPropertyGstin = gstin.trim().toUpperCase();
         }
         if (body.get("propertyAddress") instanceof String addr && !addr.isBlank()) {
-            this.propertyAddress = addr.trim();
+            nextPropertyAddress = addr.trim();
         }
         if (body.get("gstConfig") instanceof Map<?, ?> cfg) {
             BigDecimal low = cfg.get("lowSlabMax") instanceof Number n
-                ? BigDecimal.valueOf(n.doubleValue()) : gstConfig.lowSlabMaxInr();
+                ? BigDecimal.valueOf(n.doubleValue()) : nextGstConfig.lowSlabMaxInr();
             BigDecimal mid = cfg.get("midSlabMax") instanceof Number n
-                ? BigDecimal.valueOf(n.doubleValue()) : gstConfig.midSlabMaxInr();
+                ? BigDecimal.valueOf(n.doubleValue()) : nextGstConfig.midSlabMaxInr();
             int midRate = cfg.get("midSlabRate") instanceof Number n
-                ? n.intValue() : gstConfig.midSlabRatePct();
+                ? n.intValue() : nextGstConfig.midSlabRatePct();
             int highRate = cfg.get("highSlabRate") instanceof Number n
-                ? n.intValue() : gstConfig.highSlabRatePct();
+                ? n.intValue() : nextGstConfig.highSlabRatePct();
             int diningRate = cfg.get("diningGstRate") instanceof Number n
-                ? n.intValue() : gstConfig.diningGstRatePct();
+                ? n.intValue() : nextGstConfig.diningGstRatePct();
             int spaRate = cfg.get("spaGstRate") instanceof Number n
-                ? n.intValue() : gstConfig.spaGstRatePct();
-            this.gstConfig = new GstConfig(low, mid, midRate, highRate, diningRate, spaRate);
+                ? n.intValue() : nextGstConfig.spaGstRatePct();
+            nextGstConfig = new GstConfig(low, mid, midRate, highRate, diningRate, spaRate);
         }
-        if (!Objects.equals(previousGstConfig, gstConfig)) {
+        if (!Objects.equals(previousGstConfig, nextGstConfig)) {
             recordAudit("Rate Changes", "Tax Rates Updated", "Updated property GST rates", "property");
         }
-        persistPropertySettings();
+        persistence.savePropertySettings(nextPropertyName, nextPropertyGstin, nextPropertyAddress, nextGstConfig);
         broadcastSnapshotAfterCommit("property_settings_updated");
         Map<String, Object> settings = new LinkedHashMap<>();
-        settings.put("propertyName", propertyName);
-        settings.put("propertyGstin", propertyGstin);
-        settings.put("propertyAddress", propertyAddress);
-        settings.put("gstConfig", gstConfig);
+        settings.put("propertyName", nextPropertyName);
+        settings.put("propertyGstin", nextPropertyGstin);
+        settings.put("propertyAddress", nextPropertyAddress);
+        settings.put("gstConfig", nextGstConfig);
         return settings;
     }
 
     @SuppressWarnings("unchecked")
-    public synchronized PropertyCatalog updateCatalog(Map<String, Object> body) {
+    public PropertyCatalog updateCatalog(Map<String, Object> body) {
+        PropertyCatalog catalog = readCatalog();
         List<RoomTierDefinition> previousRoomTiers = catalog.roomTiers();
         List<RoomTierDefinition> roomTiers = catalog.roomTiers();
         if (body.get("roomTiers") instanceof List<?> rawTiers) {
@@ -621,7 +618,7 @@ public class HotelOperationsService {
         boolean showWing = body.get("showHotelWing") instanceof Boolean b ? b : catalog.showHotelWing();
         List<String> wings = extractStringList(body, "wings", catalog.wings(), true);
 
-        this.catalog = new PropertyCatalog(
+        PropertyCatalog nextCatalog = new PropertyCatalog(
             roomTiers,
             wings,
             wingPhotos,
@@ -639,9 +636,9 @@ public class HotelOperationsService {
         if (hasTierRateChanges(previousRoomTiers, roomTiers)) {
             recordAudit("Rate Changes", "Room Tier Rates Updated", "Updated room tier tariff rates", "room-tiers");
         }
-        persistCatalog();
+        persistCatalog(nextCatalog);
         broadcastSnapshotAfterCommit("catalog_updated");
-        return this.catalog;
+        return nextCatalog;
     }
 
     private boolean hasTierRateChanges(
@@ -674,7 +671,7 @@ public class HotelOperationsService {
         return (next.isEmpty() && !allowEmpty) ? fallback : next;
     }
 
-    public synchronized Reservation createReservation(Map<String, Object> body) {
+    public Reservation createReservation(Map<String, Object> body) {
         String guestName = body.get("guestName") instanceof String s ? s.trim() : "";
         if (guestName.isBlank()) {
             throw new IllegalArgumentException("Guest name is required");
@@ -682,6 +679,7 @@ public class HotelOperationsService {
         String rawTier = body.get("roomTier") instanceof String t ? t.trim() : "";
         String roomTier = rawTier.isBlank() ? "Any Available" : rawTier;
 
+        PropertyCatalog catalog = readCatalog();
         String defaultIdType = catalog.idTypes().isEmpty() ? "" : catalog.idTypes().get(0);
         String idType = body.get("idType") instanceof String idt && !idt.isBlank() ? idt.trim() : defaultIdType;
         String defaultLoyalty = catalog.loyaltyTiers().isEmpty() ? "" : catalog.loyaltyTiers().get(0);
@@ -692,6 +690,7 @@ public class HotelOperationsService {
         addIfAbsent(catalog.idTypes(), idType);
         addIfAbsent(catalog.loyaltyTiers(), loyaltyTier);
         addIfAbsent(catalog.bookingSources(), source);
+        persistCatalog(catalog);
 
         int nights = body.get("nights") instanceof Number n && n.intValue() > 0 ? n.intValue() : 1;
         String checkInDate = body.get("checkInDate") instanceof String d && !d.isBlank() ? d.trim() : LocalDate.now().toString();
@@ -709,7 +708,7 @@ public class HotelOperationsService {
             checkOutDate = parsedCheckIn.plusDays(nights).toString();
         }
 
-        RoomTierDefinition tierDef = findTierDef(roomTier);
+        RoomTierDefinition tierDef = findTierDef(catalog, roomTier);
         BigDecimal nightlyRate;
         if (body.get("nightlyRate") instanceof Number rn && rn.doubleValue() > 0) {
             nightlyRate = BigDecimal.valueOf(Math.round(rn.doubleValue()));
@@ -790,12 +789,11 @@ public class HotelOperationsService {
             recordAudit("Room Updates", "Room Reserved", "Reserved room " + roomToReserve.number(), roomToReserve.number());
         }
         recordAudit("Booking Changes", "Booking Created", "Created booking " + code + " for " + guestName, created.id());
-        persistCatalog();
         broadcastSnapshotAfterCommit("reservation_created_" + code);
         return created;
     }
 
-    public synchronized Reservation autoCheckIn(String reservationId, String preferredRoom) {
+    public Reservation autoCheckIn(String reservationId, String preferredRoom) {
         Reservation res = persistence.findReservation(reservationId)
                 .orElseThrow(() -> new NoSuchElementException("Reservation not found"));
         if ("Checked-In".equalsIgnoreCase(res.stage())) return res;
@@ -870,7 +868,7 @@ public class HotelOperationsService {
         if (alreadyHasRoomCharge) return;
 
         BigDecimal roomTotal = res.nightlyRateInr().multiply(BigDecimal.valueOf(res.nights())).setScale(2, RoundingMode.HALF_UP);
-        BigDecimal gstRate = HotelModels.calculateRoomGstRate(res.nightlyRateInr(), gstConfig, room.gstRateOverridePct());
+        BigDecimal gstRate = HotelModels.calculateRoomGstRate(res.nightlyRateInr(), readGstConfig(), room.gstRateOverridePct());
         BigDecimal gstAmount = HotelModels.computeGstAmount(roomTotal, gstRate);
         int gstPct = gstRate.multiply(BigDecimal.valueOf(100)).setScale(0, RoundingMode.HALF_UP).intValue();
         Instant now = Instant.now();
@@ -891,7 +889,7 @@ public class HotelOperationsService {
     }
 
     @Transactional
-    public synchronized Reservation extendStay(
+    public Reservation extendStay(
             String reservationId,
             int additionalNights) {
 
@@ -988,7 +986,7 @@ public class HotelOperationsService {
         BigDecimal gstRate =
                 HotelModels.calculateRoomGstRate(
                         nightlyRate,
-                        gstConfig,
+                        readGstConfig(),
                         room.gstRateOverridePct()
                 );
 
@@ -1097,7 +1095,7 @@ public class HotelOperationsService {
     }
 
     @Transactional
-    public synchronized Reservation moveReservation(
+    public Reservation moveReservation(
             String reservationId,
             String roomNumber) {
 
@@ -1344,7 +1342,7 @@ public class HotelOperationsService {
         }
     }
 
-    public synchronized FolioItem addFolioItem(String reservationId, Map<String, Object> body) {
+    public FolioItem addFolioItem(String reservationId, Map<String, Object> body) {
         Reservation reservation = persistence
                 .findReservation(reservationId)
                 .orElseThrow(() ->
@@ -1366,6 +1364,7 @@ public class HotelOperationsService {
         int quantity = body.get("quantity") instanceof Number q && q.intValue() > 0 ? q.intValue() : 1;
         BigDecimal unitPrice = body.get("unitPrice") instanceof Number u ? BigDecimal.valueOf(u.doubleValue()) : BigDecimal.ZERO;
 
+        PropertyCatalog catalog = readCatalog();
         FolioCategoryDefinition catDef = catalog.folioCategories().stream()
             .filter(c -> c.name().equalsIgnoreCase(category))
             .findFirst()
@@ -1403,7 +1402,7 @@ public class HotelOperationsService {
         return created;
     }
 
-    public synchronized FolioItem settleFolio(String reservationId, String paymentMethod) {
+    public FolioItem settleFolio(String reservationId, String paymentMethod) {
 
         Reservation reservation = persistence
                 .findReservation(reservationId)
@@ -1434,12 +1433,14 @@ public class HotelOperationsService {
                     "Folio has an overpayment requiring reconciliation"
             );
         }
+        PropertyCatalog catalog = readCatalog();
         String defaultMethod = catalog.paymentMethods().isEmpty() ? "" : catalog.paymentMethods().get(0);
         String chosenMethod = (paymentMethod != null && !paymentMethod.isBlank()) ? paymentMethod.trim() : defaultMethod;
         if (chosenMethod.isBlank()) {
             throw new IllegalArgumentException("Payment method is required when no payment methods are configured");
         }
         addIfAbsent(catalog.paymentMethods(), chosenMethod);
+        persistCatalog(catalog);
 
         FolioItem payment = new FolioItem(
             "fi-" + UUID.randomUUID() + "-pay", reservationId, "Payment",
@@ -1448,13 +1449,12 @@ public class HotelOperationsService {
         );
         persistence.saveFolioItem(payment);
         recordAudit("Payment Actions", "Folio Settled", "Settled folio using " + chosenMethod, reservationId);
-persistCatalog();
-broadcastSnapshotAfterCommit("folio_settled_" + reservationId);
+        broadcastSnapshotAfterCommit("folio_settled_" + reservationId);
         return payment;
     }
 
     @Transactional(readOnly = true)
-    public synchronized List<MaintenanceAsset> getMaintenanceAssets() {
+    public List<MaintenanceAsset> getMaintenanceAssets() {
 
         return persistence.findAllMaintenanceAssets()
                 .stream()
@@ -1467,7 +1467,7 @@ broadcastSnapshotAfterCommit("folio_settled_" + reservationId);
                 .toList();
     }
 
-    public synchronized MaintenanceAsset createMaintenanceAsset(Map<String, Object> body) {
+    public MaintenanceAsset createMaintenanceAsset(Map<String, Object> body) {
         String name = requiredText(body, "name");
         String category = optionalText(body, "category", "General");
         String roomNumber = optionalText(body, "roomNumber", null);
@@ -1485,7 +1485,7 @@ broadcastSnapshotAfterCommit("folio_settled_" + reservationId);
         return asset;
     }
 
-    public synchronized MaintenanceAsset updateMaintenanceAsset(String assetId, Map<String, Object> body) {
+    public MaintenanceAsset updateMaintenanceAsset(String assetId, Map<String, Object> body) {
         MaintenanceAsset current = persistence.findAsset(assetId)
                 .orElseThrow(() -> new NoSuchElementException("Maintenance asset not found: " + assetId));
         String nextRoom = body.containsKey("roomNumber")
@@ -1510,7 +1510,7 @@ broadcastSnapshotAfterCommit("folio_settled_" + reservationId);
     }
 
     @Transactional(readOnly = true)
-    public synchronized List<MaintenanceTicket> getMaintenanceTickets() {
+    public List<MaintenanceTicket> getMaintenanceTickets() {
 
         return persistence.findAllMaintenanceTickets()
                 .stream()
@@ -1523,7 +1523,7 @@ broadcastSnapshotAfterCommit("folio_settled_" + reservationId);
                 .toList();
     }
 
-    public synchronized MaintenanceTicket createMaintenanceTicket(Map<String, Object> body) {
+    public MaintenanceTicket createMaintenanceTicket(Map<String, Object> body) {
         String title = requiredText(body, "title");
         String roomNumber = optionalText(body, "roomNumber", null);
         if (roomNumber != null && persistence.findRoom(roomNumber).isEmpty()) {
@@ -1546,7 +1546,7 @@ broadcastSnapshotAfterCommit("folio_settled_" + reservationId);
         return ticket;
     }
 
-    public synchronized MaintenanceTicket updateMaintenanceTicket(String ticketId, Map<String, Object> body) {
+    public MaintenanceTicket updateMaintenanceTicket(String ticketId, Map<String, Object> body) {
         MaintenanceTicket current = persistence.findTicket(ticketId)
                 .orElseThrow(() -> new NoSuchElementException("Maintenance ticket not found: " + ticketId));
         String assignedTo = body.containsKey("assignedTo")
@@ -1597,12 +1597,12 @@ broadcastSnapshotAfterCommit("folio_settled_" + reservationId);
     }
 
     @Transactional(readOnly = true)
-    public synchronized List<GuestCrmRecord> getGuestCrmRecords() {
+    public List<GuestCrmRecord> getGuestCrmRecords() {
 
         return persistence.findAllGuestCrmRecords();
     }
 
-    public synchronized GuestProfile updateGuestProfile(String profileId, Map<String, Object> body) {
+    public GuestProfile updateGuestProfile(String profileId, Map<String, Object> body) {
         GuestProfile current = persistence.findGuest(profileId)
                 .orElseThrow(() -> new NoSuchElementException("Guest profile not found: " + profileId));
         List<String> preferences = current.preferences();
@@ -1659,7 +1659,7 @@ broadcastSnapshotAfterCommit("folio_settled_" + reservationId);
     }
 
     @Transactional(readOnly = true)
-    public synchronized List<AuditLogEntry> getAuditLog() {
+    public List<AuditLogEntry> getAuditLog() {
 
         return persistence.findAllAuditLogs()
                 .stream()
@@ -1674,7 +1674,7 @@ broadcastSnapshotAfterCommit("folio_settled_" + reservationId);
 
 
     @Transactional(readOnly = true)
-    public synchronized List<NightAuditRecord> getNightAudits() {
+    public List<NightAuditRecord> getNightAudits() {
 
         return persistence.findAllNightAudits()
                 .stream()
@@ -1687,7 +1687,7 @@ broadcastSnapshotAfterCommit("folio_settled_" + reservationId);
                 .toList();
     }
 
-    public synchronized NightAuditRecord runNightAudit(LocalDate businessDate) {
+    public NightAuditRecord runNightAudit(LocalDate businessDate) {
         LocalDate auditDate = businessDate == null ? LocalDate.now() : businessDate;
         String date = auditDate.toString();
         HotelTypedPersistenceService.NightAuditMetrics metrics = persistence.getNightAuditMetrics(date);
@@ -1712,7 +1712,7 @@ broadcastSnapshotAfterCommit("folio_settled_" + reservationId);
     }
 
     @Transactional
-    public synchronized AuditBaseline captureAuditBaseline(
+    public AuditBaseline captureAuditBaseline(
             String label) {
 
         String effectiveLabel =
@@ -1724,8 +1724,6 @@ broadcastSnapshotAfterCommit("folio_settled_" + reservationId);
                 buildBaselineSnapshot(effectiveLabel);
 
         persistence.saveAuditBaseline(baseline);
-
-        this.auditBaseline = baseline;
 
         recordAudit(
                 "Reports",
@@ -1765,7 +1763,7 @@ broadcastSnapshotAfterCommit("folio_settled_" + reservationId);
 
 
     @Transactional(readOnly = true)
-    public synchronized ShiftDiffReport computeShiftDiff() {
+    public ShiftDiffReport computeShiftDiff() {
 
         // 1. Fetch the persisted baseline.
         AuditBaseline base = persistence.readAuditBaseline();
@@ -2056,19 +2054,19 @@ broadcastSnapshotAfterCommit("folio_settled_" + reservationId);
         // 10. Compare settings.
         List<String> settingsChanges = new ArrayList<>();
 
-        if (!Objects.equals(base.propertyName(), propertyName)) {
+        if (!Objects.equals(base.propertyName(), readPropertyName())) {
             settingsChanges.add("Property name changed");
         }
 
-        if (!Objects.equals(base.propertyGstin(), propertyGstin)) {
+        if (!Objects.equals(base.propertyGstin(), readPropertyGstin())) {
             settingsChanges.add("Property GSTIN changed");
         }
 
-        if (!sameGstConfig(base.gstConfig(), gstConfig)) {
+        if (!sameGstConfig(base.gstConfig(), readGstConfig())) {
             settingsChanges.add("GST configuration changed");
         }
 
-        if (!sameCatalog(base.catalog(), catalog)) {
+        if (!sameCatalog(base.catalog(), readCatalog())) {
             settingsChanges.add("Property catalog changed");
         }
 
@@ -2185,7 +2183,7 @@ broadcastSnapshotAfterCommit("folio_settled_" + reservationId);
     }
 
     @Transactional(readOnly = true)
-    public synchronized CustomerBillDto generateCustomerBill(
+    public CustomerBillDto generateCustomerBill(
             String reservationId) {
 
         if (reservationId == null || reservationId.isBlank()) {
@@ -2258,9 +2256,9 @@ broadcastSnapshotAfterCommit("folio_settled_" + reservationId);
         return new CustomerBillDto(
                 "INV-" + reservation.confirmationCode(),
                 LocalDate.now().toString(),
-                propertyName,
-                propertyGstin,
-                propertyAddress,
+                readPropertyName(),
+                readPropertyGstin(),
+                readPropertyAddress(),
                 reservation,
                 charges,
                 payments,
@@ -2276,7 +2274,7 @@ broadcastSnapshotAfterCommit("folio_settled_" + reservationId);
         );
     }
     @Transactional
-    public synchronized CheckoutResponse completeCheckout(
+    public CheckoutResponse completeCheckout(
             String reservationId,
             CheckoutRequest request) {
 

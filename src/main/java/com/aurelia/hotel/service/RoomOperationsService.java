@@ -19,73 +19,72 @@ import java.util.NoSuchElementException;
 public class RoomOperationsService {
 
     public Room createRoom(HotelOperationsService state, Map<String, Object> body) {
-        synchronized (state) {
-            String number = body.get("number") != null ? String.valueOf(body.get("number")).trim() : "";
-            if (number.isBlank()) {
-                throw new IllegalArgumentException("Room number is required");
-            }
-            boolean duplicateDb = state.persistence().findRoom(number).isPresent();
-            if (duplicateDb) {
-                throw new IllegalStateException("Room " + number + " already exists");
-            }
+        String number = body.get("number") != null ? String.valueOf(body.get("number")).trim() : "";
+        if (number.isBlank()) {
+            throw new IllegalArgumentException("Room number is required");
+        }
+        boolean duplicateDb = state.persistence().findRoom(number).isPresent();
+        if (duplicateDb) {
+            throw new IllegalStateException("Room " + number + " already exists");
+        }
 
-            String defaultTier = state.catalog.roomTiers().isEmpty() ? "" : state.catalog.roomTiers().get(0).name();
-            String tier = body.get("tier") instanceof String t && !t.isBlank() ? t.trim() : defaultTier;
-            if (tier.isBlank()) {
-                throw new IllegalArgumentException("Room tier is required when no room tiers are configured");
-            }
-            RoomTierDefinition tierDef = state.findTierDef(tier);
+        PropertyCatalog catalog = state.readCatalog();
+        String defaultTier = catalog.roomTiers().isEmpty() ? "" : catalog.roomTiers().get(0).name();
+        String tier = body.get("tier") instanceof String t && !t.isBlank() ? t.trim() : defaultTier;
+        if (tier.isBlank()) {
+            throw new IllegalArgumentException("Room tier is required when no room tiers are configured");
+        }
+        RoomTierDefinition tierDef = state.findTierDef(catalog, tier);
 
-            int floor = body.get("floor") instanceof Number fn ? fn.intValue() : inferFloor(number);
-            String defaultWing = (state.catalog.showHotelWing() && !state.catalog.wings().isEmpty()) ? state.catalog.wings().get(0) : "";
-            String wing = body.containsKey("wing")
-                    ? (body.get("wing") != null ? String.valueOf(body.get("wing")).trim() : "")
-                    : defaultWing;
-            BigDecimal nightlyRate = body.get("nightlyRate") instanceof Number rn && rn.doubleValue() >= 0
-                    ? BigDecimal.valueOf(Math.round(rn.doubleValue()))
-                    : (tierDef != null ? tierDef.defaultRateInr() : BigDecimal.ZERO);
-            Integer gstRateOverride = body.get("gstRateOverride") instanceof Number gn && gn.intValue() >= 0
-                    ? gn.intValue()
-                    : null;
-            int maxGuests = body.get("maxGuests") instanceof Number mg && mg.intValue() > 0
-                    ? mg.intValue()
-                    : (tierDef != null ? tierDef.defaultMaxGuests() : 0);
-            int sqm = body.get("sqm") instanceof Number sq && sq.intValue() > 0
-                    ? sq.intValue()
-                    : (tierDef != null ? tierDef.defaultSqm() : 0);
+        int floor = body.get("floor") instanceof Number fn ? fn.intValue() : inferFloor(number);
+        String defaultWing = (catalog.showHotelWing() && !catalog.wings().isEmpty()) ? catalog.wings().get(0) : "";
+        String wing = body.containsKey("wing")
+                ? (body.get("wing") != null ? String.valueOf(body.get("wing")).trim() : "")
+                : defaultWing;
+        BigDecimal nightlyRate = body.get("nightlyRate") instanceof Number rn && rn.doubleValue() >= 0
+                ? BigDecimal.valueOf(Math.round(rn.doubleValue()))
+                : (tierDef != null ? tierDef.defaultRateInr() : BigDecimal.ZERO);
+        Integer gstRateOverride = body.get("gstRateOverride") instanceof Number gn && gn.intValue() >= 0
+                ? gn.intValue()
+                : null;
+        int maxGuests = body.get("maxGuests") instanceof Number mg && mg.intValue() > 0
+                ? mg.intValue()
+                : (tierDef != null ? tierDef.defaultMaxGuests() : 0);
+        int sqm = body.get("sqm") instanceof Number sq && sq.intValue() > 0
+                ? sq.intValue()
+                : (tierDef != null ? tierDef.defaultSqm() : 0);
 
-            String defaultStatus = state.catalog.roomStatuses().isEmpty() ? "Available" : state.catalog.roomStatuses().get(0);
-            String status = body.get("status") instanceof String s && !s.isBlank() ? s.trim() : defaultStatus;
-            String defaultHk = state.catalog.housekeepingStates().isEmpty() ? "Inspected" : state.catalog.housekeepingStates().get(0);
-            String hk = body.get("housekeeping") instanceof String h && !h.isBlank() ? h.trim() : defaultHk;
-            String defaultAttendant = state.catalog.attendants().isEmpty() ? "Unassigned" : state.catalog.attendants().get(0);
-            String attendant = body.get("assignedAttendant") instanceof String a && !a.isBlank() ? a.trim() : defaultAttendant;
+        String defaultStatus = catalog.roomStatuses().isEmpty() ? "Available" : catalog.roomStatuses().get(0);
+        String status = body.get("status") instanceof String s && !s.isBlank() ? s.trim() : defaultStatus;
+        String defaultHk = catalog.housekeepingStates().isEmpty() ? "Inspected" : catalog.housekeepingStates().get(0);
+        String hk = body.get("housekeeping") instanceof String h && !h.isBlank() ? h.trim() : defaultHk;
+        String defaultAttendant = catalog.attendants().isEmpty() ? "Unassigned" : catalog.attendants().get(0);
+        String attendant = body.get("assignedAttendant") instanceof String a && !a.isBlank() ? a.trim() : defaultAttendant;
 
-            String wingPhoto = !wing.isBlank() && state.catalog.wingPhotos() != null ? state.catalog.wingPhotos().get(wing) : null;
-            String image = body.get("image") instanceof String img && !img.isBlank()
-                    ? img.trim()
-                    : (tierDef != null && tierDef.image() != null ? tierDef.image() : wingPhoto);
+        String wingPhoto = !wing.isBlank() && catalog.wingPhotos() != null ? catalog.wingPhotos().get(wing) : null;
+        String image = body.get("image") instanceof String img && !img.isBlank()
+                ? img.trim()
+                : (tierDef != null && tierDef.image() != null ? tierDef.image() : wingPhoto);
 
-            List<String> amenities = new ArrayList<>();
-            if (body.get("amenities") instanceof List<?> rawAmenities) {
-                for (Object item : rawAmenities) {
-                    if (item != null && !String.valueOf(item).isBlank()) {
-                        amenities.add(String.valueOf(item).trim());
-                    }
+        List<String> amenities = new ArrayList<>();
+        if (body.get("amenities") instanceof List<?> rawAmenities) {
+            for (Object item : rawAmenities) {
+                if (item != null && !String.valueOf(item).isBlank()) {
+                    amenities.add(String.valueOf(item).trim());
                 }
             }
-            state.registerDynamicRoomOptions(tier, wing, status, hk, attendant, nightlyRate, sqm, maxGuests, image);
-
-            Room created = new Room(
-                    number, floor, wing, tier, nightlyRate, gstRateOverride, maxGuests, sqm,
-                    status, hk, attendant, null, image, amenities, Instant.now()
-            );
-            state.persistence().saveRoom(created);
-            state.recordAudit("Room Updates", "Room Created", "Created room " + number, number);
-            state.broadcastSnapshotAfterCommit("room_created_" + number);
-            state.persistCatalog();
-            return created;
         }
+        state.registerDynamicRoomOptions(catalog, tier, wing, status, hk, attendant, nightlyRate, sqm, maxGuests, image);
+
+        Room created = new Room(
+                number, floor, wing, tier, nightlyRate, gstRateOverride, maxGuests, sqm,
+                status, hk, attendant, null, image, amenities, Instant.now()
+        );
+        state.persistence().saveRoom(created);
+        state.recordAudit("Room Updates", "Room Created", "Created room " + number, number);
+        state.broadcastSnapshotAfterCommit("room_created_" + number);
+        state.persistCatalog(catalog);
+        return created;
     }
 
     private int inferFloor(String roomNumber) {
@@ -97,23 +96,20 @@ public class RoomOperationsService {
     }
 
     public Map<String, Object> deleteRoom(HotelOperationsService state, String roomNumber) {
-        synchronized (state) {
-            Room target = state.persistence().findRoom(roomNumber)
-                    .orElseThrow(() -> new NoSuchElementException("Room not found: " + roomNumber));
+        Room target = state.persistence().findRoom(roomNumber)
+                .orElseThrow(() -> new NoSuchElementException("Room not found: " + roomNumber));
 
-            if ("Occupied".equalsIgnoreCase(target.status()) || target.currentReservationId() != null) {
-                throw new IllegalStateException("Cannot delete room " + roomNumber + " while occupied or linked to an active booking");
-            }
-            state.persistence().deleteRoom(roomNumber);
-            state.recordAudit("Room Updates", "Room Deleted", "Deleted room " + roomNumber, roomNumber);
-            state.broadcastSnapshotAfterCommit("room_deleted_" + roomNumber);
-            return Map.of("deleted", true, "roomNumber", roomNumber);
+        if ("Occupied".equalsIgnoreCase(target.status()) || target.currentReservationId() != null) {
+            throw new IllegalStateException("Cannot delete room " + roomNumber + " while occupied or linked to an active booking");
         }
+        state.persistence().deleteRoom(roomNumber);
+        state.recordAudit("Room Updates", "Room Deleted", "Deleted room " + roomNumber, roomNumber);
+        state.broadcastSnapshotAfterCommit("room_deleted_" + roomNumber);
+        return Map.of("deleted", true, "roomNumber", roomNumber);
     }
 
     public Room updateRoom(HotelOperationsService state, String roomNumber, Map<String, Object> body) {
-        synchronized (state) {
-            Room room = state.persistence().findRoom(roomNumber)
+        Room room = state.persistence().findRoom(roomNumber)
                     .orElseThrow(() -> new NoSuchElementException("Room not found: " + roomNumber));
 
                 String nextStatus = body.get("status") instanceof String s && !s.isBlank()
@@ -176,7 +172,9 @@ public class RoomOperationsService {
                     nextAmenities = List.copyOf(parsed);
                 }
 
-                state.registerDynamicRoomOptions(nextTier, nextWing, nextStatus, nextHk, nextAttendant, nextRate, nextSqm, nextMaxGuests, nextImage);
+                PropertyCatalog catalog = state.readCatalog();
+                state.registerDynamicRoomOptions(catalog, nextTier, nextWing, nextStatus, nextHk, nextAttendant, nextRate, nextSqm, nextMaxGuests, nextImage);
+                state.persistCatalog(catalog);
 
                 Room updated = new Room(
                         room.number(), nextFloor, nextWing, nextTier, nextRate, nextGstOverride,
@@ -184,8 +182,6 @@ public class RoomOperationsService {
                         nextImage, nextAmenities, Instant.now()
                 );
                 state.persistence().saveRoom(updated);
-            // Persist dynamically registered catalog options.
-            state.persistCatalog();
                 boolean rateChanged = !java.util.Objects.equals(room.nightlyRateInr(), nextRate)
                         || !java.util.Objects.equals(room.gstRateOverridePct(), nextGstOverride);
                 if (rateChanged) {
@@ -206,53 +202,51 @@ public class RoomOperationsService {
                 }
                 state.broadcastSnapshotAfterCommit("room_" + roomNumber + "_updated");
                 return updated;
-        }
     }
 
     public Map<String, Object> bulkUpdateTierRate(HotelOperationsService state, Map<String, Object> body) {
-        synchronized (state) {
-            String tier = body.get("tier") != null ? String.valueOf(body.get("tier")).trim() : "";
-            if (tier.isBlank()) {
-                throw new IllegalArgumentException("Room tier/category is required");
-            }
-            Object rawRate = body.get("nightlyRate");
-            if (!(rawRate instanceof Number rateNum) || rateNum.doubleValue() < 0) {
-                throw new IllegalArgumentException("Valid nightlyRate is required");
-            }
-            BigDecimal nextRate = BigDecimal.valueOf(Math.round(rateNum.doubleValue()));
-            boolean hasOverrideKey = body.containsKey("gstRateOverride");
-            Object rawOverride = body.get("gstRateOverride");
-            Integer overridePct = null;
-            if (rawOverride instanceof Number n) {
-                if (n.intValue() < 0) {
-                    throw new IllegalArgumentException("gstRateOverride must be nonnegative");
-                }
-                overridePct = n.intValue();
-            }
-
-            int updatedCount = state.persistence().updateRoomTierRate(
-                    tier, nextRate, hasOverrideKey, overridePct);
-
-            List<RoomTierDefinition> updatedTiers = new ArrayList<>();
-            for (RoomTierDefinition definition : state.catalog.roomTiers()) {
-                if (definition.name().equalsIgnoreCase(tier)) {
-                    updatedTiers.add(new RoomTierDefinition(definition.name(), nextRate, definition.rackRateInr(), definition.defaultSqm(), definition.defaultMaxGuests(), definition.image()));
-                } else {
-                    updatedTiers.add(definition);
-                }
-            }
-            state.catalog = new PropertyCatalog(
-                    updatedTiers, state.catalog.wings(), state.catalog.wingPhotos(), state.catalog.showHotelWing(),
-                    state.catalog.roomStatuses(), state.catalog.housekeepingStates(),
-                    state.catalog.idTypes(), state.catalog.loyaltyTiers(), state.catalog.bookingSources(), state.catalog.paymentMethods(),
-                    state.catalog.folioCategories(), state.catalog.attendants(), state.catalog.gstSlabsPct()
-            );
-
-            state.recordAudit("Rate Changes", "Tier Rate Updated", "Updated tariff for " + tier, tier);
-            state.broadcastSnapshotAfterCommit("bulk_rate_" + tier);
-            state.persistCatalog();
-
-            return Map.of("updatedCount", updatedCount, "tier", tier, "nightlyRate", nextRate);
+        String tier = body.get("tier") != null ? String.valueOf(body.get("tier")).trim() : "";
+        if (tier.isBlank()) {
+            throw new IllegalArgumentException("Room tier/category is required");
         }
+        Object rawRate = body.get("nightlyRate");
+        if (!(rawRate instanceof Number rateNum) || rateNum.doubleValue() < 0) {
+            throw new IllegalArgumentException("Valid nightlyRate is required");
+        }
+        BigDecimal nextRate = BigDecimal.valueOf(Math.round(rateNum.doubleValue()));
+        boolean hasOverrideKey = body.containsKey("gstRateOverride");
+        Object rawOverride = body.get("gstRateOverride");
+        Integer overridePct = null;
+        if (rawOverride instanceof Number n) {
+            if (n.intValue() < 0) {
+                throw new IllegalArgumentException("gstRateOverride must be nonnegative");
+            }
+            overridePct = n.intValue();
+        }
+
+        int updatedCount = state.persistence().updateRoomTierRate(
+                tier, nextRate, hasOverrideKey, overridePct);
+
+        PropertyCatalog catalog = state.readCatalog();
+        List<RoomTierDefinition> updatedTiers = new ArrayList<>();
+        for (RoomTierDefinition definition : catalog.roomTiers()) {
+            if (definition.name().equalsIgnoreCase(tier)) {
+                updatedTiers.add(new RoomTierDefinition(definition.name(), nextRate, definition.rackRateInr(), definition.defaultSqm(), definition.defaultMaxGuests(), definition.image()));
+            } else {
+                updatedTiers.add(definition);
+            }
+        }
+        PropertyCatalog nextCatalog = new PropertyCatalog(
+                updatedTiers, catalog.wings(), catalog.wingPhotos(), catalog.showHotelWing(),
+                catalog.roomStatuses(), catalog.housekeepingStates(),
+                catalog.idTypes(), catalog.loyaltyTiers(), catalog.bookingSources(), catalog.paymentMethods(),
+                catalog.folioCategories(), catalog.attendants(), catalog.gstSlabsPct()
+        );
+
+        state.recordAudit("Rate Changes", "Tier Rate Updated", "Updated tariff for " + tier, tier);
+        state.broadcastSnapshotAfterCommit("bulk_rate_" + tier);
+        state.persistCatalog(nextCatalog);
+
+        return Map.of("updatedCount", updatedCount, "tier", tier, "nightlyRate", nextRate);
     }
 }

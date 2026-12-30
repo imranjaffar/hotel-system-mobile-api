@@ -43,6 +43,7 @@ public class GuestProfileEntity {
     private String loyaltyTier;
 
     @ElementCollection
+    @org.hibernate.annotations.BatchSize(size = 50)
     @CollectionTable(
             name = "guest_profile_preferences",
             joinColumns = @JoinColumn(name = "profile_id")

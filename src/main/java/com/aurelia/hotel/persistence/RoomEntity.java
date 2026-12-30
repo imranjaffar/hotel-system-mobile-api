@@ -88,6 +88,7 @@ public class RoomEntity {
     // ============================================================
 
     @ElementCollection
+    @org.hibernate.annotations.BatchSize(size = 50)
     @CollectionTable(
             name = "room_amenities",
             joinColumns = @JoinColumn(name = "room_id")

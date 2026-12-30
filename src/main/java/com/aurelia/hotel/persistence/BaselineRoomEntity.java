@@ -35,6 +35,7 @@ public class BaselineRoomEntity {
     private Instant lastUpdated;
 
     @ElementCollection
+    @org.hibernate.annotations.BatchSize(size = 50)
     @CollectionTable(
             name = "audit_baseline_room_amenities",
             joinColumns = @JoinColumn(name = "baseline_room_id")
